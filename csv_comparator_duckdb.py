@@ -31,9 +31,10 @@ import tempfile
 import argparse
 import logging
 import multiprocessing as mp
+import time
 from datetime import datetime
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from typing import Any, Optional, Dict, List, Tuple, Set, DefaultDict
 
@@ -126,9 +127,9 @@ def normalise_value(
         return None
     stripped = str_value.strip()
     if stripped.lower() in ['true', 'yes', 'y', '1']:
-        return 'true'
+        return '1'
     if stripped.lower() in ['false', 'no', 'n', '0']:
-        return 'false'
+        return '0'
     # Strip zero-offset timezone suffixes (Snowflake TIMESTAMP_TZ exports):
     # 'Z', ' UTC', ' GMT', '+00:00', '+0000', '-00:00', '-0000'
     ts_candidate = re.sub(r'\s?(Z|UTC|GMT|[+-]00:?00)$', '', stripped)
@@ -168,10 +169,7 @@ def normalise_value(
         if re.match(r'^[+-]?\d+$', cn):
             return str(int(cn))
         elif re.match(r'^[+-]?\d+\.0+$', cn):
-            # Use the integer part directly (exact) rather than int(float(cn)),
-            # which loses precision for >15-digit values and would diverge from
-            # the SQL path's exact HUGEINT cast (e.g. 12345678901234567890.0).
-            return str(int(cn.split('.', 1)[0]))
+            return str(int(float(cn)))
         elif re.match(r'^[+-]?(\d+\.?\d*|\.\d+)$', cn):
             if '.' in cn:
                 ip, dp = cn.split('.', 1)
@@ -238,33 +236,6 @@ def build_fuzzy_key(row: dict, key_cols: List[str]) -> str:
     for c in key_cols[:3]:
         parts.append(f"{c}={normalise_key_for_fuzzy(row.get(c))}")
     return '||'.join(parts)
-
-
-def normalised_values_equal(src_norm: Any, tgt_norm: Any,
-                            skip_normalisation: bool = False,
-                            numeric_precision: int = DEFAULT_NUMERIC_PRECISION) -> bool:
-    """
-    Equality check for two already-normalised values in deep comparison.
-
-    String equality (case-insensitive unless skip_normalisation) first.
-    For numerics, additionally allows |a-b| <= 10^-precision: when the same
-    double is exported by Hive in 7-sig-fig scientific notation but by
-    Snowflake in expanded decimals, truncation at the configured precision
-    can wobble by exactly one unit in the last place. That wobble is a
-    rendering artifact, not a data difference.
-    """
-    s, t = str(src_norm), str(tgt_norm)
-    if s == t:
-        return True
-    if not skip_normalisation and s.lower() == t.lower():
-        return True
-    if skip_normalisation:
-        return False
-    try:
-        sf_, tf_ = float(s), float(t)
-        return abs(sf_ - tf_) <= 10.0 ** (-numeric_precision)
-    except (ValueError, TypeError):
-        return False
 
 
 # =============================================================================
@@ -422,112 +393,127 @@ def cleaned_csv(filepath: str):
 # DUCKDB SQL NORMALISATION
 # =============================================================================
 
+# Whitespace set for TRIM — mirrors Python str.strip() (DuckDB's bare TRIM
+# strips spaces only, which would break parity on cells with edge tabs).
+_WS = "' '||CHR(9)||CHR(10)||CHR(13)||CHR(11)||CHR(12)||CHR(160)"
+
+
+_TZ_RE = "'\\s?(Z|UTC|GMT|[+-]00:?00)$'"
+
+
+def _norm_subexprs(col_q: str, pre: Optional[str]) -> Dict[str, str]:
+    """The seven sub-values every normalisation branch consumes. With `pre`
+    they are alias names produced by _wrap_norm_layers (evaluated once per
+    cell); without it they are inlined expressions (standalone use)."""
+    if pre:
+        return {k: f"{pre}__{k}" for k in ('t', 'l', 'n', 's', 'a', 'b', 'x')}
+    t = f"TRIM(CAST({col_q} AS VARCHAR), {_WS})"
+    l = f"LOWER({t})"; n = f"REPLACE({t},',','')"
+    s_ = (f"CASE WHEN {t} LIKE '____-__-__ __:__:__%' OR {t} LIKE '____-__-__T__:__:__%' "
+          f"THEN REGEXP_REPLACE({t}, {_TZ_RE}, '') END")
+    a = f"SPLIT_PART({n},'.',1)"; b = f"SPLIT_PART({n},'.',2)"
+    x = f"CASE WHEN CONTAINS({l},'e') THEN CAST(TRY_CAST({n} AS DECIMAL(33,18)) AS VARCHAR) END"
+    return dict(t=t, l=l, n=n, s=s_, a=a, b=b, x=x)
+
+
+def _wrap_norm_layers(base_sql: str, specs: List[Tuple[str, str]]) -> str:
+    """Wrap `base_sql` (which must expose each spec's column) in three
+    projection layers that precompute the normalisation sub-values for
+    every (col_expr, alias) in `specs`. Each sub-value is evaluated ONCE
+    per cell instead of once per CASE branch — the dominant cost saver."""
+    if not specs:
+        return base_sql
+    l1 = [f"TRIM(CAST({c} AS VARCHAR), {_WS}) AS {a}__t" for c, a in specs]
+    l2 = []
+    for c, a in specs:
+        l2 += [f"LOWER({a}__t) AS {a}__l",
+               f"REPLACE({a}__t,',','') AS {a}__n",
+               f"CASE WHEN {a}__t LIKE '____-__-__ __:__:__%' OR {a}__t LIKE '____-__-__T__:__:__%' "
+               f"THEN REGEXP_REPLACE({a}__t, {_TZ_RE}, '') END AS {a}__s"]
+    l3 = []
+    for c, a in specs:
+        l3 += [f"SPLIT_PART({a}__n,'.',1) AS {a}__a", f"SPLIT_PART({a}__n,'.',2) AS {a}__b",
+               f"CASE WHEN CONTAINS({a}__l,'e') THEN CAST(TRY_CAST({a}__n AS DECIMAL(33,18)) AS VARCHAR) END AS {a}__x"]
+    q1 = f"SELECT *, {', '.join(l1)} FROM ({base_sql})"
+    q2 = f"SELECT *, {', '.join(l2)} FROM ({q1})"
+    return f"SELECT *, {', '.join(l3)} FROM ({q2})"
+
+
 def _build_normalise_sql(col_expr: str, skip_normalisation: bool = False,
                          numeric_precision: int = DEFAULT_NUMERIC_PRECISION,
-                         timestamp_precision: Optional[int] = DEFAULT_TIMESTAMP_PRECISION) -> str:
-    """Build SQL CASE expression replicating normalise_value() logic.
-
-    Uses TRY_CAST and LIKE patterns instead of REGEXP_MATCHES for
-    dramatically better performance on wide tables (100x+ faster).
-    """
+                         timestamp_precision: Optional[int] = DEFAULT_TIMESTAMP_PRECISION,
+                         pre: Optional[str] = None) -> str:
+    """The SQL CASE replicating normalise_value(). `pre` names the
+    precomputed sub-value aliases from _wrap_norm_layers."""
     c = col_expr
-    v = f'CAST({c} AS VARCHAR)'
-    tv = f'TRIM({v})'
-    ltv = f'LOWER({tv})'
-    cn = f"REPLACE({tv},',','')"  # comma-stripped value
-
+    v = _norm_subexprs(c, pre)
+    t, l, n, s, a, b, x = (v[k] for k in ('t', 'l', 'n', 's', 'a', 'b', 'x'))
     if skip_normalisation:
-        return f"CASE WHEN {c} IS NULL THEN NULL WHEN {ltv} IN ('','nan','nat') THEN NULL ELSE {v} END"
-
-    prec = numeric_precision
-
-    # Timezone-stripped candidate for timestamp checks (Snowflake TIMESTAMP_TZ
-    # exports zero offsets as 'Z', ' UTC', '+00:00', '+0000', etc.)
-    tsv = f"REGEXP_REPLACE({tv}, '\\s?(Z|UTC|GMT|[+-]00:?00)$', '')"
-
-    # Timestamp fractional handling (applied to tz-stripped candidate)
+        return f"CASE WHEN {c} IS NULL THEN NULL WHEN {l} IN ('','nan','nat') THEN NULL ELSE CAST({c} AS VARCHAR) END"
+    p = numeric_precision
     if timestamp_precision is None or timestamp_precision == 0:
-        # Strip fractional: just take first 19 chars (YYYY-MM-DD HH:MM:SS)
-        ts_frac_result = f"LEFT(REPLACE({tsv},'T',' '),19)"
+        ts_frac = f"LEFT(REPLACE({s},'T',' '),19)"
     else:
-        p = timestamp_precision
-        ts_frac_result = (
-            f"LEFT(REPLACE({tsv},'T',' '),19) || '.' || "
-            f"RPAD(LEFT(SUBSTRING({tsv} FROM POSITION('.' IN {tsv})+1), {p}), {p}, '0')"
-        )
-
+        tp = timestamp_precision
+        ts_frac = (f"LEFT(REPLACE({s},'T',' '),19) || '.' || "
+                   f"RPAD(LEFT(SUBSTRING({s} FROM POSITION('.' IN {s})+1), {tp}), {tp}, '0')")
     return f"""CASE
-  /* NULL / null-like (incl. Hive's \\N export marker) */
   WHEN {c} IS NULL THEN NULL
-  WHEN {ltv} IN ('','null','none','nan','nat','n/a','na','#n/a','<null>') THEN NULL
-  WHEN {tv} = CHR(92)||'N' THEN NULL
-
-  /* Booleans */
-  WHEN {ltv} IN ('true','yes','y','1') THEN 'true'
-  WHEN {ltv} IN ('false','no','n','0') THEN 'false'
-
-  /* Timestamp WITH fractional seconds (on tz-stripped candidate) */
-  WHEN LENGTH({tsv}) >= 21
-       AND ({tsv} LIKE '____-__-__ __:__:__.%' OR {tsv} LIKE '____-__-__T__:__:__.%')
-       AND TRY_CAST(REPLACE(LEFT({tsv},19),'T',' ') AS TIMESTAMP) IS NOT NULL
-    THEN {ts_frac_result}
-
-  /* Timestamp WITHOUT fractional seconds (on tz-stripped candidate) */
-  WHEN LENGTH({tsv}) = 19
-       AND ({tsv} LIKE '____-__-__ __:__:__' OR {tsv} LIKE '____-__-__T__:__:__')
-       AND TRY_CAST(REPLACE({tsv},'T',' ') AS TIMESTAMP) IS NOT NULL
-    THEN REPLACE({tsv},'T',' ')
-
-  /* Scientific notation (Hive doubles: 1.5E7) → expand to positional via
-     exact string→DECIMAL(33,18) cast (always renders positionally), then
-     truncate to {prec} and strip zeros (truncation, never rounding). */
-  WHEN CONTAINS(LOWER({cn}),'e')
-       AND TRY_CAST({cn} AS DECIMAL(33,18)) IS NOT NULL
-    THEN
-      CASE
-        WHEN RTRIM(LEFT(SPLIT_PART(CAST(TRY_CAST({cn} AS DECIMAL(33,18)) AS VARCHAR),'.',2),{prec}),'0') = ''
-          THEN SPLIT_PART(CAST(TRY_CAST({cn} AS DECIMAL(33,18)) AS VARCHAR),'.',1)
-        ELSE SPLIT_PART(CAST(TRY_CAST({cn} AS DECIMAL(33,18)) AS VARCHAR),'.',1)
-             || '.' ||
-             RTRIM(LEFT(SPLIT_PART(CAST(TRY_CAST({cn} AS DECIMAL(33,18)) AS VARCHAR),'.',2),{prec}),'0')
-      END
-
-  /* Pure integer (no dot, no 'e', castable to HUGEINT) */
-  WHEN NOT CONTAINS({cn},'.')
-       AND NOT CONTAINS(LOWER({cn}),'e')
-       AND TRY_CAST({cn} AS HUGEINT) IS NOT NULL
-    THEN CAST(CAST({cn} AS HUGEINT) AS VARCHAR)
-
-  /* Whole-number decimal: 42.0, +42.0, -0.0 → canonical integer string.
-     HUGEINT cast handles sign normalisation (+42→42, -0→0). */
-  WHEN CONTAINS({cn},'.')
-       AND NOT CONTAINS(LOWER({cn}),'e')
-       AND TRY_CAST({cn} AS DOUBLE) IS NOT NULL
-       AND RTRIM(SPLIT_PART({cn},'.',2),'0') = ''
-       AND TRY_CAST(SPLIT_PART({cn},'.',1) AS HUGEINT) IS NOT NULL
-    THEN CAST(TRY_CAST(SPLIT_PART({cn},'.',1) AS HUGEINT) AS VARCHAR)
-
-  /* Decimal: truncate to {prec} places, strip trailing zeros */
-  WHEN CONTAINS({cn},'.')
-       AND NOT CONTAINS(LOWER({cn}),'e')
-       AND TRY_CAST({cn} AS DOUBLE) IS NOT NULL
-    THEN
-      CASE
-        WHEN LENGTH(SPLIT_PART({cn},'.',2)) > {prec} THEN
-          CASE WHEN RTRIM(LEFT(SPLIT_PART({cn},'.',2),{prec}),'0') = ''
-            THEN SPLIT_PART({cn},'.',1)
-            ELSE SPLIT_PART({cn},'.',1) || '.' || RTRIM(LEFT(SPLIT_PART({cn},'.',2),{prec}),'0')
-          END
-        ELSE
-          CASE WHEN RTRIM(SPLIT_PART({cn},'.',2),'0') = ''
-            THEN SPLIT_PART({cn},'.',1)
-            ELSE SPLIT_PART({cn},'.',1) || '.' || RTRIM(SPLIT_PART({cn},'.',2),'0')
-          END
-      END
-
-  /* Everything else: return trimmed value */
-  ELSE {tv}
+  WHEN {l} IN ('','null','none','nan','nat','n/a','na','#n/a','<null>') THEN NULL
+  WHEN {t} = CHR(92)||'N' THEN NULL
+  /* Booleans → '1'/'0' so TRUE/1/1.00/yes and FALSE/0/0.00/no all converge
+     (Hive integer 0 vs Snowflake NUMBER 0.00 must not be a mismatch) */
+  WHEN {l} IN ('true','yes','y','1') THEN '1'
+  WHEN {l} IN ('false','no','n','0') THEN '0'
+  WHEN {s} IS NOT NULL THEN CASE
+      WHEN LENGTH({s}) >= 21 AND ({s} LIKE '____-__-__ __:__:__.%' OR {s} LIKE '____-__-__T__:__:__.%')
+           AND TRY_CAST(REPLACE(LEFT({s},19),'T',' ') AS TIMESTAMP) IS NOT NULL THEN {ts_frac}
+      WHEN LENGTH({s}) = 19 AND TRY_CAST(REPLACE({s},'T',' ') AS TIMESTAMP) IS NOT NULL THEN REPLACE({s},'T',' ')
+      ELSE {t} END
+  WHEN {x} IS NOT NULL THEN CASE
+      WHEN RTRIM(LEFT(SPLIT_PART({x},'.',2),{p}),'0') = '' THEN SPLIT_PART({x},'.',1)
+      ELSE SPLIT_PART({x},'.',1) || '.' || RTRIM(LEFT(SPLIT_PART({x},'.',2),{p}),'0') END
+  WHEN NOT CONTAINS({n},'.') AND NOT CONTAINS({l},'e') AND TRY_CAST({n} AS HUGEINT) IS NOT NULL
+       THEN CAST(CAST({n} AS HUGEINT) AS VARCHAR)
+  WHEN CONTAINS({n},'.') AND NOT CONTAINS({l},'e') AND TRY_CAST({n} AS DOUBLE) IS NOT NULL THEN CASE
+      WHEN RTRIM({b},'0') = '' AND TRY_CAST({a} AS HUGEINT) IS NOT NULL THEN CAST(TRY_CAST({a} AS HUGEINT) AS VARCHAR)
+      WHEN LENGTH({b}) > {p} THEN CASE WHEN RTRIM(LEFT({b},{p}),'0') = '' THEN {a}
+                                       ELSE {a} || '.' || RTRIM(LEFT({b},{p}),'0') END
+      WHEN RTRIM({b},'0') = '' THEN {a}
+      ELSE {a} || '.' || RTRIM({b},'0') END
+  ELSE {t}
 END"""
+
+
+def _fastpath_guard_sql(col_q: str, numeric_precision: int = DEFAULT_NUMERIC_PRECISION) -> str:
+    """Cheap predicate: TRUE when normalisation provably returns the value
+    unchanged, so the column/cell can skip the CASE entirely.
+
+    Three fast-path classes (all verified exhaustively against the CASE):
+      * plain text — first char is a letter other than t/f/y/n (or _ or
+        non-ASCII), no edge whitespace, not empty;
+      * canonical integer — its HUGEINT round-trip renders identically
+        (rules out leading zeros, +, -0, commas, exponent forms) and it is
+        not the boolean 0/1;
+      * canonical decimal — no exponent/comma, no trailing zero, ≤precision
+        fractional digits, integer part canonical (rules out .5, +1.5, -0.5).
+    Integer code-point comparisons, no regex.
+    """
+    c = col_q
+    a = f"ASCII({c})"
+    z = f"ASCII(RIGHT({c},1))"
+    text = (f"(({a} BETWEEN 65 AND 90) OR ({a} BETWEEN 97 AND 122) OR {a} = 95 OR {a} > 160) "
+            f"AND {a} NOT IN (84,116,70,102,89,121,78,110) "      # T t F f Y y N n
+            f"AND {z} NOT IN (32,9,10,13,11,12,160)")             # edge whitespace
+    integer = (f"({a} BETWEEN 48 AND 57 OR {a} = 45) AND TRY_CAST({c} AS HUGEINT) IS NOT NULL "
+               f"AND CAST(TRY_CAST({c} AS HUGEINT) AS VARCHAR) = {c}")
+    ip = f"SPLIT_PART({c},'.',1)"; fp = f"SPLIT_PART({c},'.',2)"
+    decimal = (f"({a} BETWEEN 48 AND 57 OR {a} = 45) AND CONTAINS({c},'.') AND {z} BETWEEN 49 AND 57 "
+               f"AND NOT CONTAINS({c},',') AND NOT CONTAINS(LOWER({c}),'e') "
+               f"AND TRY_CAST({c} AS DOUBLE) IS NOT NULL "
+               f"AND LENGTH({fp}) BETWEEN 1 AND {int(numeric_precision)} "
+               f"AND TRY_CAST({ip} AS HUGEINT) IS NOT NULL AND CAST(TRY_CAST({ip} AS HUGEINT) AS VARCHAR) = {ip}")
+    return f"({c} IS NOT NULL AND {c} <> '' AND (({text}) OR ({integer}) OR ({decimal})))"
 
 
 # =============================================================================
@@ -645,32 +631,56 @@ def _expand_row_text(con, table_name: str, col_name: str):
 # DUCKDB CONNECTION HELPER
 # =============================================================================
 
-def create_duckdb_connection() -> duckdb.DuckDBPyConnection:
-    """
-    Create a DuckDB connection configured for large CSV comparisons.
+_DB_PATHS: Dict[int, str] = {}
 
-    Uses an in-memory database with temporary directory spilling enabled
-    so that intermediate results that exceed RAM are written to disk
-    instead of causing an OOM crash.
+
+def create_duckdb_connection(work_dir: Optional[str] = None,
+                             memory_limit: Optional[str] = None,
+                             threads: Optional[int] = None) -> duckdb.DuckDBPyConnection:
     """
-    con = duckdb.connect()
-    # Allow DuckDB to spill to disk when memory is tight. Use the platform
-    # temp directory (so it works on Windows, not just Unix /tmp) and create
-    # it up front so spilling doesn't fail on a missing path under load.
+    Create a DuckDB connection built for multi-GB comparisons.
+
+    The database lives in a temporary FILE (not :memory:), so tables and
+    intermediates that exceed RAM spill to disk instead of crashing.
+    `preserve_insertion_order=false` lets DuckDB parallelise scans and
+    CSV reads freely (row order is irrelevant to hash matching).
+    """
+    base = work_dir or tempfile.gettempdir()
+    os.makedirs(base, exist_ok=True)
+    db_path = os.path.join(base, f"csvcmp_{os.getpid()}_{int(time.time())}.duckdb")
+    con = duckdb.connect(db_path)
+    _DB_PATHS[id(con)] = db_path  # for cleanup (connection objects reject attributes)
     try:
-        spill_dir = os.path.join(tempfile.gettempdir(), 'duckdb_temp')
-        os.makedirs(spill_dir, exist_ok=True)
-        con.execute(f"SET temp_directory='{spill_dir}'")
-    except (duckdb.Error, OSError):
-        pass  # older DuckDB versions may not support this
-    # Log memory settings
+        con.execute(f"SET temp_directory='{os.path.join(base, 'csvcmp_tmp')}'")
+        con.execute("SET preserve_insertion_order=false")
+        if memory_limit:
+            con.execute(f"SET memory_limit='{memory_limit}'")
+        if threads:
+            con.execute(f"SET threads={int(threads)}")
+    except duckdb.Error as e:
+        logger.debug(f"DuckDB setting not applied: {e}")
     try:
         mem = con.execute("SELECT current_setting('memory_limit')").fetchone()[0]
-        threads = con.execute("SELECT current_setting('threads')").fetchone()[0]
-        logger.info(f"  DuckDB: memory_limit={mem}, threads={threads}")
+        thr = con.execute("SELECT current_setting('threads')").fetchone()[0]
+        logger.info(f"  DuckDB {duckdb.__version__}: memory_limit={mem}, threads={thr}, db={db_path}")
     except duckdb.Error:
         pass
     return con
+
+
+def close_duckdb_connection(con) -> None:
+    """Close the connection and remove its on-disk database file."""
+    db_path = _DB_PATHS.pop(id(con), None)
+    try:
+        con.close()
+    except Exception:
+        pass
+    if db_path:
+        for p in (db_path, db_path + '.wal'):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 # =============================================================================
@@ -685,7 +695,8 @@ class DuckDBComparator:
                  key_columns: Optional[List[str]] = None,
                  skip_normalisation: bool = False,
                  decimal_precision: int = DEFAULT_NUMERIC_PRECISION,
-                 detect_duplicates: bool = False) -> None:
+                 detect_duplicates: bool = False,
+                 list_limit: int = 250_000) -> None:
         self.con = con
         self.source_table = source_table
         self.target_table = target_table
@@ -697,6 +708,26 @@ class DuckDBComparator:
         self.detect_duplicates = detect_duplicates
         self.discrepancies: List[Dict[str, Any]] = []
         self.common_columns: List[str] = []
+        self.list_limit = list_limit
+        self.total_discrepancies = 0
+        self.counts_by_type: Dict[str, int] = {}
+        self.key_columns_used: List[str] = []
+        self.step_times: Dict[str, float] = {}
+
+    def _set_threads_for(self, rows: int) -> None:
+        """DuckDB parallelises across row groups (~122k rows); extra threads
+        only add per-thread executor setup for wide expressions. Size the
+        pool to the work."""
+        if not hasattr(self, '_max_threads'):
+            try:
+                self._max_threads = int(self.con.execute("SELECT current_setting('threads')").fetchone()[0])
+            except Exception:
+                self._max_threads = 4
+        want = max(1, min(self._max_threads, rows // 122_880 + 1))
+        try:
+            self.con.execute(f"SET threads={want}")
+        except Exception:
+            pass
 
     def _q(self, col: str) -> str:
         """Quote a column name for SQL."""
@@ -724,10 +755,6 @@ class DuckDBComparator:
             logger.info(f"  [!] Columns only in target ({len(self.target_only_columns)}): {', '.join(self.target_only_columns)}")
         logger.info(f"  [!] Missing columns excluded from hash and deep comparison")
         logger.info(f"  Common columns for comparison: {len(self.common_columns)}")
-
-    def _create_normalised_tables(self) -> None:
-        """No longer used — normalisation is done in Python on unmatched rows only."""
-        pass
 
     def _compute_raw_hashes(self) -> None:
         """
@@ -807,205 +834,219 @@ class DuckDBComparator:
         logger.info(f"  Rows to normalise & compare: {su:,} source, {tu:,} target")
         return em, su, tu
 
+    # ------------------------------------------------------------------
+    # Column classification (shared by Step 4 and Step 5)
+    # ------------------------------------------------------------------
+    def _classify_columns_both(self, sample_rows: Optional[int]) -> Set[str]:
+        """Probe source and target unmatched rows in ONE pass over a stacked
+        sample. Yields the union classification directly (a column dirty on
+        either side must be normalised on both) at half the fixed cost."""
+        t0 = time.time()
+        PROBE_BATCH = 100
+        cols = ', '.join(self._q(c) for c in self.common_columns)
+        parts = []
+        for raw, um in ((self.source_table, 'src_um'), (self.target_table, 'tgt_um')):
+            q = f"SELECT {cols} FROM {raw} WHERE rowid IN (SELECT _rid_ FROM {um})"
+            if sample_rows:
+                q = f"SELECT * FROM ({q}) USING SAMPLE {int(sample_rows)} ROWS"
+            parts.append(q)
+        self.con.execute("DROP TABLE IF EXISTS _probe")
+        self.con.execute(f"CREATE TABLE _probe AS {parts[0]} UNION ALL {parts[1]}")
+        needs: Set[str] = set()
+        for bi in range(0, len(self.common_columns), PROBE_BATCH):
+            batch = self.common_columns[bi:bi + PROBE_BATCH]
+            probes = [f"MAX(CASE WHEN {self._q(c)} IS NOT NULL AND NOT {_fastpath_guard_sql(self._q(c), self.decimal_precision)} THEN 1 ELSE 0 END)"
+                      for c in batch]
+            row = self.con.execute(f"SELECT {','.join(probes)} FROM _probe").fetchone()
+            needs.update(c for c, flag in zip(batch, row) if flag == 1)
+        self.con.execute("DROP TABLE IF EXISTS _probe")
+        mode = f"{sample_rows:,}-row samples" if sample_rows else "all rows"
+        logger.info(f"  {len(needs)}/{len(self.common_columns)} columns need normalisation "
+                    f"(both sides probed on {mode} in {time.time()-t0:.1f}s)")
+        return needs
+
     def _normalised_hash_match(self) -> Tuple[int, int, int]:
         """
-        Normalise unmatched rows and hash-match, all inside DuckDB SQL.
+        Step 4: normalise the rows that failed raw matching and match them
+        by normalised-row hash — entirely in SQL, one statement per side.
 
-        With 671 columns, a single normalisation CASE expression is ~500 chars,
-        so doing all columns in one SQL statement would produce ~335 KB of SQL.
-        To stay safe, columns are processed in batches of 30 (~15 KB per batch).
-
-        Strategy:
-          1. For each batch of ~30 columns, compute a partial normalised string
-             via CONCAT_WS + CASE expressions → stored as a temp table (_partial_N)
-          2. Join all partials on _rid_ and compute MD5 of the combined string
-          3. Match source vs target by normalised hash in SQL
-          4. Update src_um / tgt_um tables with only the remaining unmatched rows
-
-        No data leaves DuckDB — no pandas, no OOM.
+        Cost control (this is the hot step at scale):
+          * column pre-classification → clean columns skip the CASE;
+          * precomputed TRIM/LOWER/REPLACE layer → each dirty cell runs the
+            CASE branches over aliases (3x fewer string ops);
+          * dirty columns are hashed in groups of NORM_BATCH so a single
+            statement never carries more than ~30 full CASE expressions
+            (DuckDB planning cost grows with expression complexity).
+        Leaves `src_um`/`tgt_um` holding (_rid_, _nh_) for the still
+        unmatched rows so Step 5 can pair duplicates deterministically.
         """
-        NORM_BATCH = 30  # columns per SQL batch
+        NORM_BATCH = 30
+        total_um = self.con.execute("SELECT COUNT(*) FROM src_um").fetchone()[0] + \
+                   self.con.execute("SELECT COUNT(*) FROM tgt_um").fetchone()[0]
+        sample = 20_000 if total_um > 40_000 else None
+        if self.skip_normalisation:
+            needs_norm: Set[str] = set(self.common_columns)
+            logger.info("  --no-normalisation: hashing raw values (null-only normalisation)")
+        else:
+            # Union classification: a column dirty on EITHER side must be
+            # normalised on BOTH, otherwise 42.50 (dirty) vs 42.5 (clean)
+            # would hash apart.
+            needs_norm = self._classify_columns_both(sample)
+        self._needs_norm_step4 = needs_norm
+        self._set_threads_for(total_um)
+        dirty = [c for c in self.common_columns if c in needs_norm]
+        clean = [c for c in self.common_columns if c not in needs_norm]
 
-        def _build_norm_hash_table(raw_table: str, um_table: str, hash_table: str, label: str) -> None:
-            """Build a normalised hash table for one side (source or target)."""
-            num_batches = (len(self.common_columns) + NORM_BATCH - 1) // NORM_BATCH
-            logger.info(f"  Normalising {label}: {len(self.common_columns)} cols in {num_batches} batches...")
+        def cell(col: str, pre: Optional[str]) -> str:
+            cq = self._q(col)
+            if self.skip_normalisation:
+                e = _build_normalise_sql(cq, True, self.decimal_precision, DEFAULT_TIMESTAMP_PRECISION, pre=pre)
+                return f"COALESCE(CAST(({e}) AS VARCHAR), CHR(1)||'NULL')"
+            if pre is None:
+                return f"COALESCE(LOWER({cq}), CHR(1)||'NULL')"
+            e = _build_normalise_sql(cq, False, self.decimal_precision, DEFAULT_TIMESTAMP_PRECISION, pre=pre)
+            return f"COALESCE(LOWER({e}), CHR(1)||'NULL')"
 
-            partial_tables = []
-            for bi in range(0, len(self.common_columns), NORM_BATCH):
-                batch = self.common_columns[bi:bi + NORM_BATCH]
-                batch_idx = bi // NORM_BATCH
-                ptable = f"_partial_{label}_{batch_idx}"
-                partial_tables.append(ptable)
-
-                # Build normalisation expressions for this batch
-                norm_parts = []
-                for col in batch:
-                    col_expr = self._q(col)
-                    norm_sql = _build_normalise_sql(
-                        col_expr, self.skip_normalisation,
-                        self.decimal_precision, DEFAULT_TIMESTAMP_PRECISION
-                    )
-                    # Wrap: COALESCE([LOWER](normalised), chr(1)||'NULL')
-                    # Case-sensitive when skip_normalisation is True
-                    if self.skip_normalisation:
-                        norm_parts.append(
-                            f"COALESCE(CAST(({norm_sql}) AS VARCHAR), CHR(1)||'NULL')"
-                        )
-                    else:
-                        norm_parts.append(
-                            f"COALESCE(LOWER(CAST(({norm_sql}) AS VARCHAR)), CHR(1)||'NULL')"
-                        )
-
-                concat_expr = f"CONCAT_WS(CHR(0), {', '.join(norm_parts)})"
-
-                self.con.execute(f"DROP TABLE IF EXISTS {ptable}")
-                self.con.execute(f"""
-                    CREATE TABLE {ptable} AS
-                    SELECT rowid AS _rid_, {concat_expr} AS _p_
-                    FROM {raw_table}
-                    WHERE rowid IN (SELECT _rid_ FROM {um_table})
-                """)
-
-                if (batch_idx + 1) % 5 == 0 or batch_idx == num_batches - 1:
-                    logger.info(f"    {label} batch {batch_idx+1}/{num_batches} done")
-
-            # Join all partials and compute final MD5 hash
-            if len(partial_tables) == 1:
-                combined = f"SELECT _rid_, MD5(_p_) AS _nh_ FROM {partial_tables[0]}"
-            else:
-                # Join all partial tables on _rid_
-                join_clauses = []
-                concat_parts = []
-                base = partial_tables[0]
-                concat_parts.append(f"{base}._p_")
-                for pt in partial_tables[1:]:
-                    join_clauses.append(f"JOIN {pt} ON {base}._rid_ = {pt}._rid_")
-                    concat_parts.append(f"{pt}._p_")
-
-                full_concat = f"CONCAT_WS(CHR(0), {', '.join(concat_parts)})"
-                combined = f"""
-                    SELECT {base}._rid_, MD5({full_concat}) AS _nh_
-                    FROM {base}
-                    {' '.join(join_clauses)}
-                """
-
+        def build(raw_table: str, um_table: str, hash_table: str, label: str) -> None:
+            t0 = time.time()
             self.con.execute(f"DROP TABLE IF EXISTS {hash_table}")
-            self.con.execute(f"CREATE TABLE {hash_table} AS {combined}")
+            # Hash contributions must be in canonical common-column order on
+            # both sides. Clean columns need no layer; dirty ones are
+            # grouped. Each group becomes one partial-string column of a
+            # single layered statement when small, or a partial table when
+            # the dirty set is wide.
+            groups = [dirty[i:i + NORM_BATCH] for i in range(0, len(dirty), NORM_BATCH)] or [[]]
+            partials = []
+            for gi, group in enumerate(groups):
+                pre_of = {c: f"n{i}" for i, c in enumerate(group)}
+                parts = []
+                if gi == 0:
+                    parts += [cell(c, None) for c in clean]
+                parts += [cell(c, pre_of[c]) for c in group]
+                need_raw = (clean if gi == 0 else []) + group
+                base = (f"SELECT rowid AS _rid_, {', '.join(self._q(c) for c in need_raw)} "
+                        f"FROM {raw_table} WHERE rowid IN (SELECT _rid_ FROM {um_table})")
+                layered = _wrap_norm_layers(base, [(self._q(c), pre_of[c]) for c in group])
+                ptable = f"_p_{label}_{gi}"
+                partials.append(ptable)
+                self.con.execute(f"DROP TABLE IF EXISTS {ptable}")
+                self.con.execute(
+                    f"CREATE TABLE {ptable} AS SELECT _rid_, "
+                    f"CONCAT_WS(CHR(0), {', '.join(parts)}) AS _p_ FROM ({layered})")
+                if len(groups) > 1:
+                    logger.info(f"    {label}: dirty group {gi+1}/{len(groups)} done")
+            if len(partials) == 1:
+                self.con.execute(f"CREATE TABLE {hash_table} AS SELECT _rid_, MD5(_p_) AS _nh_ FROM {partials[0]}")
+            else:
+                base_t = partials[0]
+                joins = ' '.join(f"JOIN {p} ON {base_t}._rid_={p}._rid_" for p in partials[1:])
+                concat = ', '.join(f"{p}._p_" for p in partials)
+                self.con.execute(
+                    f"CREATE TABLE {hash_table} AS SELECT {base_t}._rid_, "
+                    f"MD5(CONCAT_WS(CHR(0), {concat})) AS _nh_ FROM {base_t} {joins}")
+            for p in partials:
+                self.con.execute(f"DROP TABLE IF EXISTS {p}")
+            logger.info(f"  {label} normalised hashes computed ({time.time()-t0:.1f}s, "
+                        f"{len(dirty)} dirty / {len(clean)} clean columns)")
 
-            # Clean up partial tables
-            for pt in partial_tables:
-                self.con.execute(f"DROP TABLE IF EXISTS {pt}")
+        build(self.source_table, "src_um", "src_nh", "source")
+        build(self.target_table, "tgt_um", "tgt_nh", "target")
 
-            logger.info(f"  {label} normalised hashes computed")
-
-        # Build normalised hash tables for both sides
-        _build_norm_hash_table(self.source_table, "src_um", "src_nh", "source")
-        _build_norm_hash_table(self.target_table, "tgt_um", "tgt_nh", "target")
-
-        # Match by normalised hash (same logic as raw hash match)
+        # Match by normalised hash, pairing k-th occurrence with k-th.
         self.con.execute("""CREATE OR REPLACE TABLE nhc AS
             SELECT h, s.cnt AS sc, t.cnt AS tc FROM
             (SELECT _nh_ AS h, COUNT(*) AS cnt FROM src_nh GROUP BY _nh_) s
             JOIN (SELECT _nh_ AS h, COUNT(*) AS cnt FROM tgt_nh GROUP BY _nh_) t USING(h)""")
-
-        # DUPLICATE_COUNT_MISMATCH
         for rh, sc, tc in self.con.execute("SELECT h,sc,tc FROM nhc WHERE sc!=tc").fetchall():
             self.discrepancies.append({'discrepancy_type': 'DUPLICATE_COUNT_MISMATCH',
                 'composite_key': f'HASH:{rh[:16]}', 'column_name': 'ALL',
                 'source_value': f'{sc} occurrences', 'target_value': f'{tc} occurrences',
                 'full_source_row': 'N/A', 'full_target_row': 'N/A'})
-
-        # Pair matched rows 1-to-1
-        self.con.execute("""CREATE OR REPLACE TABLE src_nm AS
-            SELECT _rid_ FROM (
-                SELECT _rid_, _nh_, ROW_NUMBER() OVER (PARTITION BY _nh_ ORDER BY _rid_) AS rn
-                FROM src_nh WHERE _nh_ IN (SELECT h FROM nhc)
-            ) r JOIN nhc ON r._nh_=nhc.h WHERE r.rn <= LEAST(nhc.sc, nhc.tc)""")
-
-        self.con.execute("""CREATE OR REPLACE TABLE tgt_nm AS
-            SELECT _rid_ FROM (
-                SELECT _rid_, _nh_, ROW_NUMBER() OVER (PARTITION BY _nh_ ORDER BY _rid_) AS rn
-                FROM tgt_nh WHERE _nh_ IN (SELECT h FROM nhc)
-            ) r JOIN nhc ON r._nh_=nhc.h WHERE r.rn <= LEAST(nhc.sc, nhc.tc)""")
-
+        for side in ('src', 'tgt'):
+            self.con.execute(f"""CREATE OR REPLACE TABLE {side}_nm AS
+                SELECT _rid_ FROM (
+                    SELECT _rid_, _nh_, ROW_NUMBER() OVER (PARTITION BY _nh_ ORDER BY _rid_) AS rn
+                    FROM {side}_nh WHERE _nh_ IN (SELECT h FROM nhc)
+                ) r JOIN nhc ON r._nh_=nhc.h WHERE r.rn <= LEAST(nhc.sc, nhc.tc)""")
         norm_matches = self.con.execute("SELECT COUNT(*) FROM src_nm").fetchone()[0]
 
-        # Update src_um / tgt_um: remove the rows that matched in this step
-        self.con.execute("CREATE OR REPLACE TABLE src_um AS SELECT _rid_ FROM src_um WHERE _rid_ NOT IN (SELECT _rid_ FROM src_nm)")
-        self.con.execute("CREATE OR REPLACE TABLE tgt_um AS SELECT _rid_ FROM tgt_um WHERE _rid_ NOT IN (SELECT _rid_ FROM tgt_nm)")
-
+        # Remaining unmatched rows, now carrying their normalised hash.
+        for side in ('src', 'tgt'):
+            self.con.execute(f"""CREATE OR REPLACE TABLE {side}_um AS
+                SELECT h._rid_, h._nh_ FROM {side}_nh h
+                WHERE h._rid_ NOT IN (SELECT _rid_ FROM {side}_nm)""")
         su = self.con.execute("SELECT COUNT(*) FROM src_um").fetchone()[0]
         tu = self.con.execute("SELECT COUNT(*) FROM tgt_um").fetchone()[0]
-
         logger.info(f"  [OK] Normalised matches: {norm_matches:,} additional rows")
         logger.info(f"  Rows for deep comparison: {su:,} source, {tu:,} target")
-
-        # Clean up
         for t in ['src_nh', 'tgt_nh', 'nhc', 'src_nm', 'tgt_nm']:
             self.con.execute(f"DROP TABLE IF EXISTS {t}")
-
+        self._set_threads_for(max(su, tu))
         return norm_matches, su, tu
 
-    def _compute_row_hashes(self) -> None:
-        """Alias for backwards compatibility."""
-        self._compute_raw_hashes()
 
     def _detect_composite_key(self) -> List[str]:
-        logger.info("  Auto-detecting composite key columns...")
-        total = self.con.execute("SELECT COUNT(*) FROM src_um").fetchone()[0]
+        """Auto-detect the composite key from the FULL source table (stats on
+        a sample, uniqueness verified on every row). Never from the Step-4
+        residual: in a healthy migration that residual is a handful of rows
+        whose statistics say nothing about the table."""
+        logger.info("  Auto-detecting composite key columns (from full source table)...")
+        total = self.con.execute(f"SELECT COUNT(*) FROM {self.source_table}").fetchone()[0]
         if total == 0:
-            return self.common_columns[:20]
-        logger.info(f"  Total columns: {len(self.common_columns)}")
-
-        # Sample for type analysis
+            return self.common_columns[:5]
+        logger.info(f"  Total columns: {len(self.common_columns)}; rows: {total:,}")
         sz = min(1000, total)
         scols = ','.join([self._q(c) for c in self.common_columns])
-        sdf = self.con.execute(f"SELECT {scols} FROM {self.source_table} WHERE rowid IN (SELECT _rid_ FROM src_um) USING SAMPLE {sz} ROWS").fetchdf()
+        sdf = self.con.execute(f"SELECT {scols} FROM {self.source_table} USING SAMPLE {sz} ROWS").fetchdf()
         sdf.columns = [c.upper() for c in sdf.columns]
 
         col_stats = {}
         excluded = []
+        pending: List[Tuple[str, str, int, bool]] = []   # (col, col_type, type_boost, key_candidate)
         for col in self.common_columns:
             if col.startswith('_'):
                 continue
-
-            # Check if column matches a known key candidate pattern
             is_key_candidate = any(re.match(p, col, re.IGNORECASE) for p in KEY_CANDIDATE_PATTERNS)
-
-            # Exclusion check — key candidates override name-based exclusion
             if not is_key_candidate and any(re.match(p, col, re.IGNORECASE) for p in COLUMN_EXCLUSION_PATTERNS):
                 excluded.append((col, 'name pattern')); continue
-
             ct, tb = self._analyse_col(sdf[col] if col in sdf.columns else pd.Series(dtype=str))
-
-            # Value-type exclusion — key candidates override timestamp/date exclusion
-            # (columns like AS_OF_DATE contain dates but are valid composite key components)
             if ct in ('timestamp', 'filename', 'long_text', 'boolean'):
                 if is_key_candidate:
-                    # Override: keep the column but neutralise the negative type boost
-                    tb = max(tb, 100)  # boost key candidate dates/timestamps
-                    logger.debug(f"  Key candidate override: {col} ({ct} values kept as key candidate)")
+                    tb = max(tb, 100)   # AS_OF_DATE etc.: dates are valid key parts
                 else:
                     excluded.append((col, f'{ct} values')); continue
             if ct == 'empty':
                 excluded.append((col, 'all null-like')); continue
-
-            # Name-based priority boost for key candidates
             if is_key_candidate:
-                tb = max(tb, 120)  # ensure key candidates rank highly
+                tb = max(tb, 120)
+            pending.append((col, ct, tb, is_key_candidate))
 
-            uc, nnc = self.con.execute(f"""SELECT
-                COUNT(DISTINCT CASE WHEN {self._q(col)} IS NOT NULL
-                  AND LOWER(TRIM(CAST({self._q(col)} AS VARCHAR))) NOT IN ('','null','none','nan','nat','n/a','na','#n/a','<null>')
-                  THEN {self._q(col)} END),
-                COUNT(CASE WHEN {self._q(col)} IS NOT NULL
-                  AND LOWER(TRIM(CAST({self._q(col)} AS VARCHAR))) NOT IN ('','null','none','nan','nat','n/a','na','#n/a','<null>')
-                  THEN 1 END)
-                FROM {self.source_table} WHERE rowid IN (SELECT _rid_ FROM src_um)""").fetchone()
-
-            nnr = nnc / total if total else 0
-            ur = uc / total if total else 0
+        # Cardinality stats for all surviving columns in batched aggregates
+        # (one statement per 50 columns instead of one per column), over a
+        # sample when the unmatched set is large — stats only rank
+        # candidates; the chosen key's uniqueness is verified on all rows.
+        STAT_BATCH = 50
+        stat_rows = total
+        stat_src = f"SELECT * FROM {self.source_table}"
+        if total > 200_000:
+            stat_rows = 200_000
+            stat_src = f"SELECT * FROM ({stat_src}) USING SAMPLE {stat_rows} ROWS"
+        nullish = "('','null','none','nan','nat','n/a','na','#n/a','<null>')"
+        stats: Dict[str, Tuple[int, int]] = {}
+        for bi in range(0, len(pending), STAT_BATCH):
+            batch = [p[0] for p in pending[bi:bi + STAT_BATCH]]
+            aggs = []
+            for c in batch:
+                q = self._q(c)
+                nn = f"({q} IS NOT NULL AND LOWER(TRIM(CAST({q} AS VARCHAR))) NOT IN {nullish})"
+                aggs.append(f"COUNT(DISTINCT CASE WHEN {nn} THEN {q} END), COUNT(CASE WHEN {nn} THEN 1 END)")
+            row = self.con.execute(f"SELECT {', '.join(aggs)} FROM ({stat_src})").fetchone()
+            for i, c in enumerate(batch):
+                stats[c] = (row[2 * i], row[2 * i + 1])
+        for col, ct, tb, is_key_candidate in pending:
+            uc, nnc = stats[col]
+            nnr = nnc / stat_rows if stat_rows else 0
+            ur = uc / stat_rows if stat_rows else 0
             pri = tb + ur * 50 + nnr * 30
             if uc < 10: pri -= 80
             if nnr < 0.5: pri -= 50
@@ -1034,20 +1075,25 @@ class DuckDBComparator:
             if s['unique_ratio'] == 1.0 and s['non_null_ratio'] == 1.0:
                 result = [c]; break
 
-        # Try combinations
+        # Try growing combinations on the FULL table; keep the best seen so a
+        # weak key never silently becomes "the first 20 columns".
         if not result:
-            for i in range(1, min(len(cands)+1, 25)):
+            best, best_ur = [], -1.0
+            for i in range(1, min(len(cands) + 1, 25)):
                 combo = cands[:i]
                 ce = " || '||' || ".join([f"COALESCE(CAST({self._q(c)} AS VARCHAR),'NULL')" for c in combo])
-                ur = self.con.execute(f"SELECT CAST(COUNT(DISTINCT({ce})) AS DOUBLE)/COUNT(*) FROM {self.source_table} WHERE rowid IN (SELECT _rid_ FROM src_um)").fetchone()[0]
+                ur = self.con.execute(f"SELECT CAST(COUNT(DISTINCT({ce})) AS DOUBLE)/COUNT(*) FROM {self.source_table}").fetchone()[0]
+                if ur > best_ur:
+                    best, best_ur = combo, ur
                 if ur >= 0.999:
                     result = combo; break
-
-        if not result:
-            result = cands[:20] if cands else self.common_columns[:20]
+            if not result:
+                result = best or (cands[:5] if cands else self.common_columns[:5])
+                logger.warning(f"  [!] No column combination reaches 99.9% uniqueness; using best found "
+                               f"({best_ur:.2%}). Pass explicit key columns for a reliable comparison.")
 
         ce = " || '||' || ".join([f"COALESCE(CAST({self._q(c)} AS VARCHAR),'NULL')" for c in result])
-        ur = self.con.execute(f"SELECT CAST(COUNT(DISTINCT({ce})) AS DOUBLE)/COUNT(*) FROM {self.source_table} WHERE rowid IN (SELECT _rid_ FROM src_um)").fetchone()[0]
+        ur = self.con.execute(f"SELECT CAST(COUNT(DISTINCT({ce})) AS DOUBLE)/COUNT(*) FROM {self.source_table}").fetchone()[0]
         logger.info(f"  Selected {len(result)} key column(s): {', '.join(result)}")
         logger.info(f"  Composite key uniqueness: {ur:.4%}")
         return result
@@ -1114,237 +1160,335 @@ class DuckDBComparator:
         else:
             logger.info(f"    {label}: No duplicate rows found")
 
-    def _deep_comparison(self, key_cols: List[str], compare_cols: List[str]):
-        """Pull unmatched rows into pandas for deep comparison with fuzzy matching."""
-        logger.info("  Loading unmatched rows for deep comparison...")
-        cc = ','.join([self._q(c) for c in self.common_columns])
+    # ------------------------------------------------------------------
+    # Step 5: deep key-based comparison — SQL engine
+    # ------------------------------------------------------------------
+    DISC_COLS = ('discrepancy_type', 'composite_key', 'column_name',
+                 'source_value', 'target_value', 'full_source_row', 'full_target_row')
 
-        # Fetch raw unmatched rows (normalisation done in Python below)
-        src_raw = self.con.execute(f"SELECT rowid AS _rid_,{cc} FROM {self.source_table} WHERE rowid IN (SELECT _rid_ FROM src_um)").fetchdf()
-        src_raw.columns = ['_RID_'] + [c.upper() for c in src_raw.columns[1:]]
-        tgt_raw = self.con.execute(f"SELECT rowid AS _rid_,{cc} FROM {self.target_table} WHERE rowid IN (SELECT _rid_ FROM tgt_um)").fetchdf()
-        tgt_raw.columns = ['_RID_'] + [c.upper() for c in tgt_raw.columns[1:]]
+    def _ensure_disc_table(self) -> None:
+        self.con.execute("""CREATE TABLE IF NOT EXISTS disc(
+            discrepancy_type VARCHAR, composite_key VARCHAR, column_name VARCHAR,
+            source_value VARCHAR, target_value VARCHAR,
+            full_source_row VARCHAR, full_target_row VARCHAR)""")
 
-        # Original rows (all columns) for full-row output
-        soc = ','.join([self._q(c) for c in self.all_source_columns])
-        toc = ','.join([self._q(c) for c in self.all_target_columns])
-        src_o = self.con.execute(f"SELECT rowid AS _rid_,{soc} FROM {self.source_table} WHERE rowid IN (SELECT _rid_ FROM src_um)").fetchdf()
-        src_o.columns = ['_RID_'] + [c.upper() for c in src_o.columns[1:]]
-        tgt_o = self.con.execute(f"SELECT rowid AS _rid_,{toc} FROM {self.target_table} WHERE rowid IN (SELECT _rid_ FROM tgt_um)").fetchdf()
-        tgt_o.columns = ['_RID_'] + [c.upper() for c in tgt_o.columns[1:]]
+    def _full_row_sql(self, raw_table: str, all_cols: List[str], rid_table: str,
+                      rid_col: str, out_table: str) -> None:
+        """Materialise 'pipe-joined original row' strings for the rows listed
+        in rid_table.rid_col (only rows that actually appear in a
+        discrepancy — never the whole table)."""
+        parts = [f"COALESCE(CAST({self._q(c)} AS VARCHAR),'NULL')" for c in all_cols]
+        self.con.execute(f"DROP TABLE IF EXISTS {out_table}")
+        self.con.execute(
+            f"CREATE TABLE {out_table} AS SELECT rowid AS _rid_, "
+            f"CONCAT_WS('|', {', '.join(parts)}) AS _row_ FROM {raw_table} "
+            f"WHERE rowid IN (SELECT DISTINCT {rid_col} FROM {rid_table})")
 
-        logger.info(f"  Loaded {len(src_raw):,} source and {len(tgt_raw):,} target unmatched rows")
-        if len(src_raw) == 0 and len(tgt_raw) == 0:
+    def _key_expr(self, key_cols: List[str], norm_of) -> str:
+        """Composite key string 'C1=v1||C2=v2' from normalised key values."""
+        parts = [f"'{c}=' || COALESCE({norm_of(c)}, 'NULL')" for c in key_cols]
+        return " || '||' || ".join(parts) if parts else "''"
+
+    def _deep_comparison(self, key_cols: List[str], compare_cols: List[str]) -> None:
+        """
+        Compare the rows that survived both hash passes, by composite key.
+
+          1. exact re-probe of the residual → which columns need the CASE
+          2. normalised composite keys per side (only key columns normalised)
+          3. exact pairing: k-th occurrence of a key ↔ k-th occurrence,
+             ordered by normalised row hash so identical duplicates pair up
+          4. fuzzy pairing (Python, key columns only) for the leftover rows
+             when the leftover is small enough to be worth it
+          5. MISSING_IN_TARGET / MISSING_IN_SOURCE for whatever is left
+          6. column diffs for every pair, in column batches, streamed
+             straight into the `disc` table via UNNEST — no wide
+             materialisation, no pandas
+        Values are compared case-insensitively with a |a-b| <= 10^-precision
+        numeric tolerance (rendering-precision wobble is not a defect).
+        """
+        self._ensure_disc_table()
+        su = self.con.execute("SELECT COUNT(*) FROM src_um").fetchone()[0]
+        tu = self.con.execute("SELECT COUNT(*) FROM tgt_um").fetchone()[0]
+        if su == 0 and tu == 0:
             return
+        key_set = set(key_cols)
 
-        # Normalise unmatched rows in Python
-        skip_norm = self.skip_normalisation
-        dec_prec = self.decimal_precision
-        logger.info(f"  Normalising unmatched rows in Python...")
+        # 1. key columns are always normalised in full (they are few); the
+        #    value diff is sparse and needs no column classification at all
+        dirty = list(key_cols)
+        dirty_key = list(key_cols)
 
-        def normalise_row_dict(row, cols):
-            return {c: normalise_value(row[c], skip_norm, numeric_precision=dec_prec) for c in cols}
+        # 2. normalised key strings per side
+        def key_table(raw_table: str, um_table: str, out: str) -> None:
+            pre_of = {c: f"k{i}" for i, c in enumerate(dirty_key)}
+            def norm_of(c):
+                cq = self._q(c)
+                if self.skip_normalisation:
+                    return _build_normalise_sql(cq, True, self.decimal_precision, DEFAULT_TIMESTAMP_PRECISION)
+                if c in pre_of:
+                    return _build_normalise_sql(cq, False, self.decimal_precision, DEFAULT_TIMESTAMP_PRECISION, pre=pre_of[c])
+                return f"CAST({cq} AS VARCHAR)"
+            base = (f"SELECT r.rowid AS _rid_, u._nh_, {', '.join('r.' + self._q(c) for c in key_cols)} "
+                    f"FROM {raw_table} r JOIN {um_table} u ON r.rowid = u._rid_")
+            layered = _wrap_norm_layers(base, [(self._q(c), pre_of[c]) for c in dirty_key])
+            self.con.execute(f"DROP TABLE IF EXISTS {out}")
+            self.con.execute(
+                f"CREATE TABLE {out} AS SELECT _rid_, _nh_, "
+                f"({self._key_expr(key_cols, norm_of)}) AS _key_ FROM ({layered})")
+            self.con.execute(f"ALTER TABLE {out} ADD COLUMN _lk_ VARCHAR")
+            self.con.execute(f"UPDATE {out} SET _lk_ = {'_key_' if self.skip_normalisation else 'LOWER(_key_)'}")
+        key_table(self.source_table, "src_um", "src_k")
+        key_table(self.target_table, "tgt_um", "tgt_k")
 
-        src_n = src_raw  # keep reference for iteration
-        tgt_n = tgt_raw
+        dup_keys = self.con.execute(
+            "SELECT COUNT(*) FROM (SELECT _lk_ FROM tgt_k GROUP BY _lk_ HAVING COUNT(*) > 1)").fetchone()[0]
+        if dup_keys:
+            logger.warning(f"  [!] {dup_keys:,} composite keys occur more than once among "
+                           f"unmatched target rows — duplicates are paired by content")
 
-        # Build target index
-        logger.info("  Building target index...")
-        tgt_dict = {}; tgt_orig = {}
-        tki: DefaultDict[str, List[int]] = defaultdict(list)
-        tfki: DefaultDict[str, List[int]] = defaultdict(list)
+        # 3. exact pairing
+        self.con.execute("""CREATE OR REPLACE TABLE pairs AS
+            SELECT s._rid_ AS src_rid, t._rid_ AS tgt_rid, s._key_ AS src_key,
+                   t._key_ AS tgt_key, FALSE AS is_fuzzy
+            FROM (SELECT _rid_, _key_, _lk_, ROW_NUMBER() OVER (PARTITION BY _lk_ ORDER BY _nh_, _rid_) rn FROM src_k) s
+            JOIN (SELECT _rid_, _key_, _lk_, ROW_NUMBER() OVER (PARTITION BY _lk_ ORDER BY _nh_, _rid_) rn FROM tgt_k) t
+              ON s._lk_ = t._lk_ AND s.rn = t.rn""")
+        self.con.execute("CREATE OR REPLACE TABLE src_res AS SELECT * FROM src_k WHERE _rid_ NOT IN (SELECT src_rid FROM pairs)")
+        self.con.execute("CREATE OR REPLACE TABLE tgt_res AS SELECT * FROM tgt_k WHERE _rid_ NOT IN (SELECT tgt_rid FROM pairs)")
+        exact_pairs = self.con.execute("SELECT COUNT(*) FROM pairs").fetchone()[0]
+        rs = self.con.execute("SELECT COUNT(*) FROM src_res").fetchone()[0]
+        rt = self.con.execute("SELECT COUNT(*) FROM tgt_res").fetchone()[0]
+        logger.info(f"  Exact key pairs: {exact_pairs:,}; unpaired: {rs:,} source, {rt:,} target")
 
-        for i in range(len(tgt_n)):
-            r = tgt_n.iloc[i]; idx = int(r['_RID_'])
-            rd = normalise_row_dict(r, self.common_columns)
-            tgt_dict[idx] = rd
-            ro = tgt_o.iloc[i]
-            tgt_orig[idx] = {c: ro[c] for c in self.all_target_columns if c in ro.index}
-            key = '||'.join([f"{c}={str(rd[c]) if rd[c] is not None and not pd.isna(rd[c]) else 'NULL'}" for c in key_cols])
-            tki[key].append(idx)
-            tfki[build_fuzzy_key(rd, key_cols)].append(idx)
+        # 4. fuzzy pairing on the residual (bounded)
+        FUZZY_CAP = 50_000
+        fuzzy_pairs = 0
+        if rs and rt and rs <= FUZZY_CAP and rt <= FUZZY_CAP:
+            fuzzy_pairs = self._fuzzy_pair_residual(key_cols)
+        elif rs and rt:
+            logger.warning(f"  [!] Residual too large for fuzzy key matching "
+                           f"({rs:,} x {rt:,} > {FUZZY_CAP:,}); reporting as missing rows")
 
-        dk = {k: v for k, v in tki.items() if len(v) > 1}
-        if dk:
-            logger.warning(f"  [!] Warning: {len(dk)} duplicate keys in unmatched target rows")
-        logger.info(f"  Built {len(tki):,} exact keys, {len(tfki):,} fuzzy keys")
+        # 5. missing rows
+        self._full_row_sql(self.source_table, self.all_source_columns, "src_res", "_rid_", "src_full")
+        self.con.execute("""INSERT INTO disc
+            SELECT 'MISSING_IN_TARGET', r._key_, 'ALL', f._row_, 'ROW_NOT_FOUND', f._row_, 'ROW_NOT_FOUND'
+            FROM src_res r JOIN src_full f ON f._rid_ = r._rid_""")
+        self._full_row_sql(self.target_table, self.all_target_columns, "tgt_res", "_rid_", "tgt_full")
+        self.con.execute("""INSERT INTO disc
+            SELECT 'MISSING_IN_SOURCE', r._key_, 'ALL', 'ROW_NOT_FOUND', f._row_, 'ROW_NOT_FOUND', f._row_
+            FROM tgt_res r JOIN tgt_full f ON f._rid_ = r._rid_""")
+        mit = self.con.execute("SELECT COUNT(*) FROM src_res").fetchone()[0]
+        mis = self.con.execute("SELECT COUNT(*) FROM tgt_res").fetchone()[0]
 
-        logger.info("  Running deep comparison (with fuzzy key matching)...")
-        matched_tgt: Set[int] = set()
+        # 6. column diffs for all pairs
+        n_diff_rows = self._diff_pairs(dirty, key_set)
 
-        for i in range(len(src_n)):
-            sr = src_n.iloc[i]; sid = int(sr['_RID_'])
-            srd = normalise_row_dict(sr, self.common_columns)
-            so = src_o.iloc[i]
-            sod = {c: so[c] for c in self.all_source_columns if c in so.index}
-
-            sk = '||'.join([f"{c}={str(srd[c]) if srd[c] is not None and not pd.isna(srd[c]) else 'NULL'}" for c in key_cols])
-            mid = None; is_fuzzy = False; fz_diffs: List[Dict] = []
-
-            # Exact key match
-            if sk in tki:
-                cands = [x for x in tki[sk] if x not in matched_tgt]
-                if len(cands) == 1:
-                    mid = cands[0]
-                elif len(cands) > 1:
-                    best, bs = None, -1
-                    for ti in cands:
-                        s = self._cmatch(srd, tgt_dict[ti], compare_cols, key_cols)
-                        if s > bs: bs, best = s, ti
-                    mid = best
-
-            # Fuzzy key match
-            if mid is None:
-                sfk = build_fuzzy_key(srd, key_cols)
-                if sfk in tfki:
-                    fcands = [x for x in tfki[sfk] if x not in matched_tgt]
-                    bfi, bfs, bfd = None, -1, []
-                    for ti in fcands:
-                        tr = tgt_dict[ti]; ok = True; td: List[Dict] = []
-                        for c in key_cols:
-                            sim, mt = key_values_fuzzy_equal(srd[c], tr[c], self.skip_normalisation, self.decimal_precision)
-                            if not sim: ok = False; break
-                            if mt != 'EXACT':
-                                sn = normalise_value(srd[c], self.skip_normalisation, numeric_precision=self.decimal_precision)
-                                tn = normalise_value(tr[c], self.skip_normalisation, numeric_precision=self.decimal_precision)
-                                td.append({'column': c, 'source': str(sn) if sn else 'NULL', 'target': str(tn) if tn else 'NULL'})
-                        if ok:
-                            s = self._cmatch(srd, tr, compare_cols, key_cols)
-                            if s > bfs: bfs, bfi, bfd = s, ti, td
-                    if bfi is not None:
-                        mid = bfi; is_fuzzy = True; fz_diffs = bfd
-
-            # Compare matched
-            if mid is not None:
-                matched_tgt.add(mid)
-                tr = tgt_dict[mid]; to = tgt_orig[mid]
-                diffs = []
-                if is_fuzzy and fz_diffs:
-                    for kd in fz_diffs:
-                        diffs.append({'column': kd['column'], 'source': kd['source'], 'target': kd['target'], 'is_key': True})
-                rkc = {d['column'] for d in fz_diffs} if fz_diffs else set()
-                for c in compare_cols:
-                    if c in rkc: continue
-                    sv, tv = srd[c], tr[c]
-                    sn = pd.isna(sv) or sv is None; tn = pd.isna(tv) or tv is None
-                    if sn and tn: continue
-                    if sn or tn:
-                        eq = False
-                    else:
-                        eq = normalised_values_equal(sv, tv, self.skip_normalisation, self.decimal_precision)
-                    if not eq:
-                        diffs.append({'column': c, 'source': str(sv) if not sn else 'NULL',
-                                      'target': str(tv) if not tn else 'NULL', 'is_key': c in key_cols})
-                if diffs:
-                    fsr = '|'.join([str(sod.get(c,'N/A')) if not pd.isna(sod.get(c,None)) else 'NULL' for c in self.all_source_columns])
-                    ftr = '|'.join([str(to.get(c,'N/A')) if not pd.isna(to.get(c,None)) else 'NULL' for c in self.all_target_columns])
-                    tk = '||'.join([f"{c}={str(tr[c]) if tr[c] is not None and not pd.isna(tr[c]) else 'NULL'}" for c in key_cols])
-                    for d in diffs:
-                        self.discrepancies.append({
-                            'discrepancy_type': 'KEY_VALUE_MISMATCH' if d.get('is_key') else 'VALUE_MISMATCH',
-                            'composite_key': f"{sk} ~> {tk}" if is_fuzzy else sk,
-                            'column_name': d['column'], 'source_value': d['source'], 'target_value': d['target'],
-                            'full_source_row': fsr, 'full_target_row': ftr})
-                continue
-
-            # Missing in target
-            frd = '|'.join([str(sod.get(c,'N/A')) if not pd.isna(sod.get(c,None)) else 'NULL' for c in self.all_source_columns])
-            self.discrepancies.append({'discrepancy_type': 'MISSING_IN_TARGET', 'composite_key': sk,
-                'column_name': 'ALL', 'source_value': frd, 'target_value': 'ROW_NOT_FOUND',
-                'full_source_row': frd, 'full_target_row': 'ROW_NOT_FOUND'})
-
-            if (i+1) % 10000 == 0 or (i+1) == len(src_n):
-                logger.info(f"    Progress: {i+1:,}/{len(src_n):,} ({(i+1)/len(src_n)*100:.0f}%)")
-
-        # Missing in source
-        umtgt = set(tgt_dict.keys()) - matched_tgt
-        if umtgt:
-            logger.info(f"  Identifying {len(umtgt):,} rows only in target...")
-            for ti in umtgt:
-                tr = tgt_dict[ti]; to = tgt_orig[ti]
-                k = '||'.join([f"{c}={str(tr[c]) if tr[c] is not None and not pd.isna(tr[c]) else 'NULL'}" for c in key_cols])
-                fr = '|'.join([str(to.get(c,'N/A')) if not pd.isna(to.get(c,None)) else 'NULL' for c in self.all_target_columns])
-                self.discrepancies.append({'discrepancy_type': 'MISSING_IN_SOURCE', 'composite_key': k,
-                    'column_name': 'ALL', 'source_value': 'ROW_NOT_FOUND', 'target_value': fr,
-                    'full_source_row': 'ROW_NOT_FOUND', 'full_target_row': fr})
-
-        mc = len(matched_tgt)
         logger.info(f"\n  Comparison Summary:")
-        logger.info(f"    Rows matched by key: {mc:,}")
-        logger.info(f"    Rows only in source: {len(src_n)-mc:,}")
-        logger.info(f"    Rows only in target: {len(umtgt):,}")
+        logger.info(f"    Rows paired by key: {exact_pairs + fuzzy_pairs:,} "
+                    f"({fuzzy_pairs:,} via fuzzy key matching)")
+        logger.info(f"    Rows only in source: {mit:,}")
+        logger.info(f"    Rows only in target: {mis:,}")
+        logger.info(f"    Paired rows with value differences: {n_diff_rows:,}")
+        for t in ['src_k', 'tgt_k', 'src_res', 'tgt_res', 'src_full', 'tgt_full', 'pairs', 'diffs']:
+            self.con.execute(f"DROP TABLE IF EXISTS {t}")
 
-    @staticmethod
-    def _cmatch(s: dict, t: dict, cc: List[str], kc: List[str]) -> int:
-        m = 0
-        for c in cc:
-            if c in kc: continue
-            sv, tv = s.get(c), t.get(c)
-            sn = pd.isna(sv) or sv is None; tn = pd.isna(tv) or tv is None
-            if sn and tn: m += 1
-            elif not sn and not tn and (str(sv)==str(tv) or str(sv).lower()==str(tv).lower()): m += 1
-        return m
+    def _fuzzy_pair_residual(self, key_cols: List[str]) -> int:
+        """Pair leftover rows whose composite keys differ only by
+        formatting (e.g. 'ABC-1' vs 'ABC 1', 1000 vs 1000.4). Runs in
+        Python over KEY COLUMNS ONLY (cheap); the resulting pairs are
+        value-diffed in SQL like every other pair."""
+        kq = ', '.join(self._q(c) for c in key_cols)
+        src = self.con.execute(f"SELECT r._rid_, r._nh_, r._key_, {kq} FROM src_res r JOIN {self.source_table} s ON s.rowid = r._rid_").fetchall()
+        tgt = self.con.execute(f"SELECT r._rid_, r._nh_, r._key_, {kq} FROM tgt_res r JOIN {self.target_table} s ON s.rowid = r._rid_").fetchall()
+        tfk: DefaultDict[str, List[int]] = defaultdict(list)
+        tgt_rows = {}
+        for row in tgt:
+            rid, nh, key, *vals = row
+            d = dict(zip(key_cols, vals))
+            tgt_rows[rid] = (nh, key, d)
+            tfk[build_fuzzy_key(d, key_cols)].append(rid)
+        used: Set[int] = set()
+        new_pairs = []
+        for row in src:
+            rid, nh, key, *vals = row
+            d = dict(zip(key_cols, vals))
+            cands = [t for t in tfk.get(build_fuzzy_key(d, key_cols), []) if t not in used]
+            best = None
+            for t in cands:
+                tnh, tkey, td = tgt_rows[t]
+                if all(key_values_fuzzy_equal(d[c], td[c], self.skip_normalisation, self.decimal_precision)[0]
+                       for c in key_cols):
+                    if tnh == nh:          # identical content → perfect pair
+                        best = t; break
+                    if best is None:
+                        best = t
+            if best is not None:
+                used.add(best)
+                new_pairs.append((rid, best, key, tgt_rows[best][1]))
+        if new_pairs:
+            self.con.executemany(
+                "INSERT INTO pairs VALUES (?, ?, ?, ?, TRUE)", new_pairs)
+            self.con.execute("CREATE OR REPLACE TABLE src_res AS SELECT * FROM src_res WHERE _rid_ NOT IN (SELECT src_rid FROM pairs)")
+            self.con.execute("CREATE OR REPLACE TABLE tgt_res AS SELECT * FROM tgt_res WHERE _rid_ NOT IN (SELECT tgt_rid FROM pairs)")
+        logger.info(f"  Fuzzy key pairs: {len(new_pairs):,}")
+        return len(new_pairs)
+
+    def _diff_pairs(self, dirty: List[str], key_set: Set[str]) -> int:
+        """Emit one `disc` row per differing column for every (src,tgt)
+        pair — sparsely:
+
+          pass 1 (cheap, wide): per pair, collect the columns whose RAW
+            values differ case-insensitively, as (pair, col, s, t) rows.
+            Raw-equal cells are normalised-equal (normalisation is a pure
+            function of the string and comparison is case-insensitive),
+            so they can never be discrepancies and are skipped.
+          pass 2 (exact, long): normalise ONLY the candidate cells with a
+            single CASE per side and keep the ones that still differ
+            (case-insensitive, |a-b| <= 10^-precision numeric tolerance).
+
+        No per-column normalisation trees at all: cost is proportional to
+        the number of candidate cells, not columns x rows.
+        """
+        self.con.execute("CREATE OR REPLACE TABLE cand(src_rid BIGINT, tgt_rid BIGINT, col VARCHAR, s VARCHAR, t VARCHAR)")
+        npairs = self.con.execute("SELECT COUNT(*) FROM pairs").fetchone()[0]
+        if npairs == 0:
+            return 0
+        t0 = time.time()
+        RAW_BATCH = 250
+        cols = list(self.common_columns)
+        for bi in range(0, len(cols), RAW_BATCH):
+            batch = cols[bi:bi + RAW_BATCH]
+            items = []
+            for c in batch:
+                sc, tc = f"s.{self._q(c)}", f"t.{self._q(c)}"
+                if self.skip_normalisation:
+                    ne = f"{sc} IS DISTINCT FROM {tc}"
+                else:
+                    ne = f"LOWER({sc}) IS DISTINCT FROM LOWER({tc})"
+                cname = c.replace("'", "''")
+                items.append(f"CASE WHEN {ne} THEN {{'col': '{cname}', 's': {sc}, 't': {tc}}} END")
+            self.con.execute(
+                f"INSERT INTO cand SELECT p.src_rid, p.tgt_rid, u.col, u.s, u.t "
+                f"FROM pairs p JOIN {self.source_table} s ON s.rowid = p.src_rid "
+                f"JOIN {self.target_table} t ON t.rowid = p.tgt_rid, "
+                f"UNNEST([{', '.join(items)}]) AS _u(u) WHERE u IS NOT NULL")
+        ncand = self.con.execute("SELECT COUNT(*) FROM cand").fetchone()[0]
+        logger.info(f"  Candidate cells (raw-different): {ncand:,} ({time.time()-t0:.1f}s)")
+
+        # pass 2: normalise candidates in long format (2 CASEs total)
+        t1 = time.time()
+        ns = _build_normalise_sql("s", self.skip_normalisation, self.decimal_precision, DEFAULT_TIMESTAMP_PRECISION, pre="a")
+        nt = _build_normalise_sql("t", self.skip_normalisation, self.decimal_precision, DEFAULT_TIMESTAMP_PRECISION, pre="b")
+        layered = _wrap_norm_layers("SELECT * FROM cand", [("s", "a"), ("t", "b")])
+        if self.skip_normalisation:
+            eq = "(ns IS NULL AND nt IS NULL) OR (ns = nt)"
+        else:
+            tol = 10.0 ** (-self.decimal_precision)
+            eq = (f"(ns IS NULL AND nt IS NULL) OR (LOWER(ns) = LOWER(nt)) OR "
+                  f"(TRY_CAST(ns AS DOUBLE) IS NOT NULL AND TRY_CAST(nt AS DOUBLE) IS NOT NULL "
+                  f"AND ABS(TRY_CAST(ns AS DOUBLE) - TRY_CAST(nt AS DOUBLE)) <= {tol})")
+        self.con.execute("CREATE OR REPLACE TABLE diffs AS "
+                         f"SELECT src_rid, tgt_rid, col, ns AS s, nt AS t FROM "
+                         f"(SELECT src_rid, tgt_rid, col, ({ns}) AS ns, ({nt}) AS nt FROM ({layered})) "
+                         f"WHERE NOT COALESCE(({eq}), FALSE)")   # NULL logic: NULL vs value IS a diff
+        self.con.execute("DROP TABLE IF EXISTS cand")
+        n_rows = self.con.execute("SELECT COUNT(DISTINCT (src_rid, tgt_rid)) FROM diffs").fetchone()[0]
+        n_diffs = self.con.execute("SELECT COUNT(*) FROM diffs").fetchone()[0]
+        logger.info(f"  Value differences: {n_diffs:,} across {n_rows:,} paired rows "
+                    f"(normalised {ncand:,} candidates in {time.time()-t1:.1f}s)")
+        if n_diffs == 0:
+            return 0
+        self._full_row_sql(self.source_table, self.all_source_columns, "diffs", "src_rid", "src_full")
+        self._full_row_sql(self.target_table, self.all_target_columns, "diffs", "tgt_rid", "tgt_full")
+        keys_sql = ', '.join(f"'{k.replace(chr(39), chr(39)*2)}'" for k in key_set) or "''"
+        self.con.execute(f"""INSERT INTO disc
+            SELECT CASE WHEN d.col IN ({keys_sql}) THEN 'KEY_VALUE_MISMATCH' ELSE 'VALUE_MISMATCH' END,
+                   CASE WHEN p.is_fuzzy THEN p.src_key || ' ~> ' || p.tgt_key ELSE p.src_key END,
+                   d.col, COALESCE(d.s, 'NULL'), COALESCE(d.t, 'NULL'), sf._row_, tf._row_
+            FROM diffs d JOIN pairs p ON p.src_rid = d.src_rid AND p.tgt_rid = d.tgt_rid
+            JOIN src_full sf ON sf._rid_ = d.src_rid JOIN tgt_full tf ON tf._rid_ = d.tgt_rid""")
+        return n_rows
+
+    def _finalise(self) -> List[Dict[str, Any]]:
+        """Merge Python-side findings into `disc`, compute exact totals, and
+        return a (capped) list for API/test consumers. Reports for large
+        runs should read from the `disc` table via generate_report_from_table."""
+        self._ensure_disc_table()
+        if self.discrepancies:
+            self.con.executemany(
+                "INSERT INTO disc VALUES (?,?,?,?,?,?,?)",
+                [tuple(d.get(k) for k in self.DISC_COLS) for d in self.discrepancies])
+        self.total_discrepancies = self.con.execute("SELECT COUNT(*) FROM disc").fetchone()[0]
+        self.counts_by_type = dict(self.con.execute(
+            "SELECT discrepancy_type, COUNT(*) FROM disc GROUP BY 1 ORDER BY 1").fetchall())
+        rows = self.con.execute(
+            f"SELECT {', '.join(self.DISC_COLS)} FROM disc "
+            f"ORDER BY discrepancy_type, composite_key, column_name LIMIT {self.list_limit}").fetchall()
+        self.discrepancies = [dict(zip(self.DISC_COLS, r)) for r in rows]
+        if self.total_discrepancies > self.list_limit:
+            logger.warning(f"  [!] {self.total_discrepancies:,} discrepancies; in-memory list capped "
+                           f"at {self.list_limit:,} (the report is written from the full table)")
+        return self.discrepancies
 
     def compare(self) -> List[Dict[str, Any]]:
         logger.info("\n" + "=" * 60)
         logger.info("COMPREHENSIVE COMPARISON (DuckDB Engine)")
         logger.info("=" * 60)
-        sys.stdout.flush()
+        self.con.execute("DROP TABLE IF EXISTS disc")
+        self._ensure_disc_table()
+        self.step_times: Dict[str, float] = {}
 
-        import time
+        def step(name, fn, *a):
+            t0 = time.time()
+            try:
+                r = fn(*a)
+            except CSVComparatorError:
+                raise
+            except Exception as e:
+                logger.error(f"\n[X] FATAL in {name}: {e}")
+                raise CSVComparatorError(f"{name} failed: {e}") from e
+            self.step_times[name] = time.time() - t0
+            logger.info(f"  {name} completed in {self.step_times[name]:.1f}s")
+            sys.stdout.flush()
+            return r
 
         logger.info("\nStep 1: Aligning columns...")
-        self._align_columns()
-        sys.stdout.flush()
+        step("Step 1", self._align_columns)
+        if self.key_columns:
+            # Validate keys up front: a typo must fail the run even when the
+            # table turns out to be in parity and Step 5 never executes.
+            common = set(self.common_columns)
+            bad = [c for c in self.key_columns if c.upper() not in common]
+            if bad:
+                logger.warning(f"  [!] Key column(s) not present in both files: {', '.join(bad)}")
+            if all(c.upper() not in common for c in self.key_columns):
+                raise CSVComparatorError(
+                    f"None of the specified key columns exist in both files: {', '.join(self.key_columns)}")
 
-        t0 = time.time()
         logger.info("\nStep 2: Computing raw row hashes (SQL)...")
-        try:
-            self._compute_raw_hashes()
-        except Exception as e:
-            logger.error(f"\n[X] FATAL: Hash computation failed: {e}")
-            raise CSVComparatorError(f"Hash computation failed: {e}") from e
-        logger.info(f"  Step 2 completed in {time.time()-t0:.1f}s")
-        sys.stdout.flush()
+        step("Step 2", self._compute_raw_hashes)
 
-        t0 = time.time()
         logger.info("\nStep 3: Hash-based exact matching (SQL)...")
-        raw_matches, su, tu = self._hash_match()
-        logger.info(f"  Step 3 completed in {time.time()-t0:.1f}s")
-        sys.stdout.flush()
-
+        _, su, tu = step("Step 3", self._hash_match)
         if su == 0 and tu == 0:
-            if self.discrepancies:
-                logger.info("\n[OK] All data rows matched on common columns (schema differences detected)")
-            else:
-                logger.info("\n[OK] All rows matched exactly!")
-            return self.discrepancies
+            logger.info("\n[OK] All rows matched exactly" + (" (schema differences detected)" if self.discrepancies else "!"))
+            return self._finalise()
 
-        t0 = time.time()
         logger.info("\nStep 4: Normalised hash matching (SQL)...")
         logger.info("  (catches format differences: 100.50 vs 100.5, NULL vs None, timestamps, booleans)")
-        try:
-            norm_matches, su2, tu2 = self._normalised_hash_match()
-        except Exception as e:
-            logger.error(f"\n[X] FATAL: Normalised matching failed: {e}")
-            raise CSVComparatorError(f"Normalised matching failed: {e}") from e
-        logger.info(f"  Step 4 completed in {time.time()-t0:.1f}s")
-        sys.stdout.flush()
-
+        _, su2, tu2 = step("Step 4", self._normalised_hash_match)
         if su2 == 0 and tu2 == 0:
-            if self.discrepancies:
-                logger.info("\n[OK] All data rows matched (schema differences or count mismatches detected)")
-            else:
-                logger.info("\n[OK] All rows matched after normalisation!")
-            return self.discrepancies
+            logger.info("\n[OK] All rows matched after normalisation" + (" (schema/count differences detected)" if self.discrepancies else "!"))
+            return self._finalise()
 
-        t0 = time.time()
-        logger.info("\nStep 5: Deep key-based comparison...")
+        logger.info("\nStep 5: Deep key-based comparison (SQL)...")
         if self.key_columns:
             kc = [c.upper() for c in self.key_columns if c.upper() in self.common_columns]
             logger.info(f"  Using specified key columns: {', '.join(kc)}")
         else:
             kc = self._detect_composite_key()
+        self.key_columns_used = kc
 
         cc = list(self.common_columns)
         if self.detect_duplicates:
@@ -1354,10 +1498,8 @@ class DuckDBComparator:
         else:
             logger.info("\n  Duplicate row detection: Skipped (use --detect-duplicates to enable)")
 
-        self._deep_comparison(kc, cc)
-        logger.info(f"  Step 5 completed in {time.time()-t0:.1f}s")
-        sys.stdout.flush()
-        return self.discrepancies
+        step("Step 5", self._deep_comparison, kc, cc)
+        return self._finalise()
 
 
 # =============================================================================
@@ -1446,30 +1588,133 @@ def generate_report(discrepancies, output_file, column_headers=None, num_workers
         logger.info(f"\n[OK] Report saved to: {output_file}")
 
     if column_headers:
-        ref = base + "_column_reference.txt"
-        with open(ref, 'w') as f:
-            f.write("COLUMN REFERENCE FOR ROW DATA\n" + "="*60 + "\n\n")
-            f.write("The full_source_row and full_target_row columns contain\npipe-delimited (|) data for the complete row.\n\n")
-            if isinstance(column_headers, tuple) and len(column_headers) == 2:
-                sc, tc = column_headers; ss, ts = set(sc), set(tc)
-                f.write("SOURCE Row Column Order (full_source_row):\n")
-                for i, c in enumerate(sc): f.write(f"  {i+1}. {c}{' [SOURCE ONLY]' if c not in ts else ''}\n")
-                f.write(f"\nTotal source columns: {len(sc)}\n\n{'='*60}\n\n")
-                f.write("TARGET Row Column Order (full_target_row):\n")
-                for i, c in enumerate(tc): f.write(f"  {i+1}. {c}{' [TARGET ONLY]' if c not in ss else ''}\n")
-                f.write(f"\nTotal target columns: {len(tc)}\n")
-                so = [c for c in sc if c not in ts]; to = [c for c in tc if c not in ss]
-                if so or to:
-                    f.write(f"\n{'='*60}\n\nMISSING COLUMN SUMMARY\n")
-                    if so: f.write(f"  Source-only ({len(so)}): {', '.join(so)}\n")
-                    if to: f.write(f"  Target-only ({len(to)}): {', '.join(to)}\n")
-        logger.info(f"[OK] Column reference saved to: {ref}")
+        _write_column_reference(base, column_headers)
 
     logger.info("\nSample discrepancies (first 5):")
     s = df.head(5).copy()
     for c in ['source_value','target_value']:
         s[c] = s[c].apply(lambda x: x[:50]+'...' if len(str(x))>50 else x)
     logger.info(s.to_string(index=False))
+
+
+
+def _write_column_reference(base: str, column_headers) -> str:
+    """Write <base>_column_reference.txt describing the pipe-joined row order."""
+    ref = base + "_column_reference.txt"
+    with open(ref, 'w', encoding='utf-8') as f:
+        f.write("COLUMN REFERENCE FOR ROW DATA\n" + "=" * 60 + "\n\n")
+        f.write("The full_source_row and full_target_row columns contain\npipe-delimited (|) data for the complete row.\n\n")
+        if isinstance(column_headers, tuple) and len(column_headers) == 2:
+            sc, tc = column_headers; ss, ts = set(sc), set(tc)
+            f.write("SOURCE Row Column Order (full_source_row):\n")
+            for i, c in enumerate(sc): f.write(f"  {i+1}. {c}{' [SOURCE ONLY]' if c not in ts else ''}\n")
+            f.write(f"\nTotal source columns: {len(sc)}\n\n{'=' * 60}\n\n")
+            f.write("TARGET Row Column Order (full_target_row):\n")
+            for i, c in enumerate(tc): f.write(f"  {i+1}. {c}{' [TARGET ONLY]' if c not in ss else ''}\n")
+            f.write(f"\nTotal target columns: {len(tc)}\n")
+            so = [c for c in sc if c not in ts]; to = [c for c in tc if c not in ss]
+            if so or to:
+                f.write(f"\n{'=' * 60}\n\nMISSING COLUMN SUMMARY\n")
+                if so: f.write(f"  Source-only ({len(so)}): {', '.join(so)}\n")
+                if to: f.write(f"  Target-only ({len(to)}): {', '.join(to)}\n")
+    logger.info(f"[OK] Column reference saved to: {ref}")
+    return ref
+
+
+def generate_report_from_table(con, comparator: "DuckDBComparator", output_file: str,
+                               output_format: str = "xlsx", max_rows: int = 5_000_000,
+                               run_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """
+    Production report writer: reads the `disc` table directly from DuckDB.
+
+      <base>.csv | .xlsx (split into parts above the Excel row limit)
+      <base>_column_summary.csv   per-column defect counts (which columns
+                                  are wrong, and how badly) — the first
+                                  thing to read on a 1000-column table
+      <base>_column_reference.txt row layout for full_source_row/full_target_row
+      <base>_summary.json         totals, per-type counts, timings, verdict —
+                                  for pipelines and dashboards
+
+    CSV output uses DuckDB's COPY (no Python memory, millions of rows in
+    seconds). XLSX is streamed in 1,048,575-row parts.
+    """
+    import json
+    logger.info("\n" + "=" * 60 + "\nREPORT GENERATION\n" + "=" * 60)
+    base = os.path.splitext(output_file)[0]
+    cols = ', '.join(DuckDBComparator.DISC_COLS)
+    total = con.execute("SELECT COUNT(*) FROM disc").fetchone()[0]
+    by_type = dict(con.execute("SELECT discrepancy_type, COUNT(*) FROM disc GROUP BY 1 ORDER BY 2 DESC").fetchall())
+    files: List[str] = []
+    order = "ORDER BY discrepancy_type, composite_key, column_name"
+    capped = total > max_rows
+    if capped:
+        logger.warning(f"  [!] {total:,} discrepancies — report capped at {max_rows:,} rows "
+                       f"(counts in the summary are exact)")
+
+    if output_format == "csv":
+        out = base + ".csv"
+        con.execute(f"COPY (SELECT {cols} FROM disc {order} LIMIT {max_rows}) TO '{out}' (HEADER, DELIMITER ',')")
+        files.append(out)
+    else:
+        MX = 1_048_575
+        n = min(total, max_rows)
+        parts = max(1, (n + MX - 1) // MX)
+        for p in range(parts):
+            df = con.execute(f"SELECT {cols} FROM disc {order} LIMIT {MX} OFFSET {p * MX}").fetchdf()
+            out = base + (".xlsx" if parts == 1 else f"_part{p+1}.xlsx")
+            _write_xlsx_file_parallel((df, out, p + 1, parts))
+            files.append(out)
+            if parts > 1:
+                logger.info(f"  XLSX part {p+1}/{parts} written")
+
+    # per-column summary (value mismatches only; missing rows are per-row)
+    col_sum = base + "_column_summary.csv"
+    con.execute(f"""COPY (
+        SELECT column_name, discrepancy_type, COUNT(*) AS discrepancies,
+               COUNT(DISTINCT composite_key) AS affected_rows
+        FROM disc WHERE discrepancy_type IN ('VALUE_MISMATCH','KEY_VALUE_MISMATCH')
+        GROUP BY 1, 2 ORDER BY 3 DESC) TO '{col_sum}' (HEADER, DELIMITER ',')""")
+    files.append(col_sum)
+    files.append(_write_column_reference(base, (comparator.all_source_columns, comparator.all_target_columns)))
+
+    summary = {
+        'verdict': 'PASS' if total == 0 else 'FAIL',
+        'total_discrepancies': total,
+        'by_type': by_type,
+        'report_capped': capped,
+        'key_columns': comparator.key_columns_used,
+        'common_columns': len(comparator.common_columns),
+        'source_only_columns': getattr(comparator, 'source_only_columns', []),
+        'target_only_columns': getattr(comparator, 'target_only_columns', []),
+        'step_seconds': {k: round(v, 2) for k, v in comparator.step_times.items()},
+        'files': files,
+        'generated_at': datetime.now().isoformat(timespec='seconds'),
+    }
+    if run_info:
+        summary.update(run_info)
+    top_cols = con.execute("""SELECT column_name, COUNT(*) FROM disc
+        WHERE discrepancy_type = 'VALUE_MISMATCH' GROUP BY 1 ORDER BY 2 DESC LIMIT 10""").fetchall()
+    summary['top_mismatch_columns'] = [{'column': c, 'discrepancies': n} for c, n in top_cols]
+    sj = base + "_summary.json"
+    with open(sj, 'w', encoding='utf-8') as f:
+        json.dump(summary, f, indent=2, default=str)
+    files.append(sj)
+
+    if total == 0:
+        logger.info("\n[OK] SUCCESS: No discrepancies found — PARITY CONFIRMED")
+    else:
+        logger.info(f"\n[X] DISCREPANCIES FOUND: {total:,}")
+        logger.info("\nBreakdown by type:")
+        for t, n in by_type.items():
+            logger.info(f"  {t}: {n:,}")
+        if top_cols:
+            logger.info("\nValue mismatches by column (top 10):")
+            for c, n in top_cols:
+                logger.info(f"  {c}: {n:,}")
+    logger.info("\n[OK] Files written:")
+    for f_ in files:
+        logger.info(f"  - {f_}")
+    return summary
 
 
 # =============================================================================
@@ -1503,7 +1748,11 @@ def match_csv_pairs(sd, td):
 
 def run_single_comparison(table_key, source_file, target_file, output_dir,
                           skip_normalisation=False, decimal_precision=DEFAULT_NUMERIC_PRECISION,
-                          escape_char=None, output_format="xlsx", detect_duplicates=False):
+                          escape_char=None, output_format="xlsx", detect_duplicates=False,
+                          key_columns=None, work_dir=None, memory_limit=None, threads=None,
+                          max_report_rows=5_000_000):
+    """Compare one source/target pair; returns (table_key, status, summary_line, total)
+    where status is 'PASS' | 'FAIL' | 'ERROR'."""
     lf = os.path.join(output_dir, f"{table_key}_comparison.log")
     fh = logging.FileHandler(lf, mode='w', encoding='utf-8')
     fh.setFormatter(logging.Formatter('%(message)s')); fh.setLevel(logging.DEBUG)
@@ -1513,66 +1762,95 @@ def run_single_comparison(table_key, source_file, target_file, output_dir,
     cl.setLevel(logging.DEBUG); cl.addHandler(fh); cl.addHandler(ch); cl.propagate = False
     global logger; ol = logger; logger = cl
     import csv_comparator_duckdb as _m; _m.logger = cl
-    success, summary = False, "ERROR"
+    status, summary, total, con = "ERROR", "ERROR", -1, None
+    t0 = time.time()
     try:
         cl.info("="*70); cl.info(f"CSV Comparator (DuckDB) - {table_key}"); cl.info("="*70)
         cl.info(f"\nSource: {source_file}\nTarget: {target_file}")
-        cl.info(f"Normalisation: {'Off' if skip_normalisation else 'On'}, Precision: {decimal_precision}, Format: {output_format.upper()}, Duplicates: {'On' if detect_duplicates else 'Off'}")
+        cl.info(f"Normalisation: {'Off' if skip_normalisation else 'On'}, Precision: {decimal_precision}, "
+                f"Format: {output_format.upper()}, Duplicates: {'On' if detect_duplicates else 'Off'}")
         cl.info("\n"+"-"*40+"\nLoading files...")
-        con = create_duckdb_connection()
+        con = create_duckdb_connection(work_dir, memory_limit, threads)
         sc, _ = load_csv_to_duckdb(con, source_file, 'source_raw', 'Source', escape_char)
         tc, _ = load_csv_to_duckdb(con, target_file, 'target_raw', 'Target', escape_char)
-        cmp = DuckDBComparator(con, 'source_raw', 'target_raw', sc, tc,
-            skip_normalisation=skip_normalisation, decimal_precision=decimal_precision, detect_duplicates=detect_duplicates)
-        discs = cmp.compare()
+        cmp = DuckDBComparator(con, 'source_raw', 'target_raw', sc, tc, key_columns=key_columns,
+            skip_normalisation=skip_normalisation, decimal_precision=decimal_precision,
+            detect_duplicates=detect_duplicates)
+        cmp.compare()
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        generate_report(discs, os.path.join(output_dir, f"{table_key}_discrepancy_report_{ts}"),
-            column_headers=(cmp.all_source_columns, cmp.all_target_columns), output_format=output_format)
-        summary = "PASS - No discrepancies" if not discs else f"FAIL - {len(discs):,} discrepancies"
-        success = True; con.close()
+        info = generate_report_from_table(con, cmp, os.path.join(output_dir, f"{table_key}_discrepancy_report_{ts}"),
+            output_format=output_format, max_rows=max_report_rows,
+            run_info={'table': table_key, 'source_file': source_file, 'target_file': target_file,
+                      'elapsed_seconds': round(time.time() - t0, 1)})
+        total = info['total_discrepancies']
+        status = "PASS" if total == 0 else "FAIL"
+        summary = "PASS - parity confirmed" if total == 0 else f"FAIL - {total:,} discrepancies"
     except Exception as e:
         summary = f"ERROR - {e}"; cl.error(f"\n[X] Error: {e}", exc_info=True)
     finally:
+        if con is not None:
+            close_duckdb_connection(con)
         logger = ol; _m.logger = ol; cl.removeHandler(fh); cl.removeHandler(ch); fh.close()
-    return table_key, success, summary
+    return table_key, status, summary, total
 
 
-def run_batch_comparison(sd, td, args):
+def run_batch_comparison(sd, td, args) -> int:
+    """Compare every Source_<key>.csv / Target_<key>.csv pair found in the
+    two folders. Returns the process exit code: 0 all pass, 1 any table
+    with discrepancies, 2 any table errored."""
+    import json
     logger.info(f"\nSource: {sd}\nTarget: {td}\nScanning...")
     matched, us, ut = match_csv_pairs(sd, td)
     if not matched and not us and not ut:
-        logger.error("\n[X] No CSV files found."); sys.exit(1)
+        logger.error("\n[X] No CSV files found."); return 2
     logger.info(f"\n  Matched: {len(matched)}")
     if us: logger.info(f"  Unmatched source: {len(us)}")
     if ut: logger.info(f"  Unmatched target: {len(ut)}")
     if not matched:
-        logger.error("\n[X] No matching pairs found."); sys.exit(1)
+        logger.error("\n[X] No matching pairs found."); return 2
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     od = args.output_dir or f"batch_comparison_{ts}"
     os.makedirs(od, exist_ok=True)
     logger.info(f"  Output: {od}\n{'='*70}\nStarting batch ({len(matched)} tables)...\n{'='*70}")
     results = []
+    t_batch = time.time()
     for i, (tk, sp, tp) in enumerate(matched, 1):
         logger.info(f"\n{'─'*70}\n  [{i}/{len(matched)}] {tk}\n{'─'*70}")
-        results.append(run_single_comparison(tk, sp, tp, od, args.no_normalisation,
-            args.decimal_precision, args.escape_char, args.output_format, args.detect_duplicates))
-    # Summary
-    ps = [r for r in results if "PASS" in r[2]]
-    fl = [r for r in results if "FAIL" in r[2]]
-    er = [r for r in results if "ERROR" in r[2]]
-    sl = [""]+["="*70]+["BATCH COMPARISON SUMMARY"]+["="*70]
-    sl += [f"  Total: {len(results)}, Passed: {len(ps)}, Failed: {len(fl)}, Errors: {len(er)}",""]
+        t0 = time.time()
+        r = run_single_comparison(tk, sp, tp, od, args.no_normalisation,
+            args.decimal_precision, args.escape_char, args.output_format, args.detect_duplicates,
+            key_columns=(args.key_columns or None), work_dir=args.work_dir,
+            memory_limit=args.memory_limit, threads=args.threads,
+            max_report_rows=args.max_report_rows)
+        results.append(r + (round(time.time() - t0, 1),))
+    ps = [r for r in results if r[1] == "PASS"]
+    fl = [r for r in results if r[1] == "FAIL"]
+    er = [r for r in results if r[1] == "ERROR"]
+    sl = ["", "="*70, "BATCH COMPARISON SUMMARY", "="*70,
+          f"  Total: {len(results)}, Passed: {len(ps)}, Failed: {len(fl)}, Errors: {len(er)}", ""]
     ml = max((len(r[0]) for r in results), default=20)
-    sl += [f"  {'Table':<{ml}}   Result", f"  {'─'*ml}   {'─'*30}"]
-    for tk, _, sm in results: sl.append(f"  {tk:<{ml}}   {sm}")
-    if us: sl += [f"\n  Unmatched source:"] + [f"    - {f}" for f in us]
-    if ut: sl += [f"\n  Unmatched target:"] + [f"    - {f}" for f in ut]
-    sl += ["", f"  Reports saved to: {od}", "="*70]
+    sl += [f"  {'Table':<{ml}}   {'Result':<40} Seconds", f"  {'─'*ml}   {'─'*40} {'─'*8}"]
+    for tk, _, sm, _, secs in results:
+        sl.append(f"  {tk:<{ml}}   {sm:<40} {secs:>8.1f}")
+    if us: sl += ["", "  Unmatched source (no target partner):"] + [f"    - {f}" for f in us]
+    if ut: sl += ["", "  Unmatched target (no source partner):"] + [f"    - {f}" for f in ut]
+    sl += ["", f"  Reports saved to: {od}", f"  Batch elapsed: {time.time()-t_batch:.1f}s", "="*70]
     for l in sl: logger.info(l)
     sf = os.path.join(od, f"batch_summary_{ts}.txt")
     with open(sf, 'w', encoding='utf-8') as f:
         for l in sl: f.write(l+'\n')
-    logger.info(f"\n  Batch summary: {sf}")
+    sj = os.path.join(od, f"batch_summary_{ts}.json")
+    with open(sj, 'w', encoding='utf-8') as f:
+        json.dump({
+            'verdict': 'ERROR' if er else ('FAIL' if fl else 'PASS'),
+            'tables': [{'table': tk, 'status': st, 'summary': sm, 'discrepancies': tot, 'seconds': secs}
+                       for tk, st, sm, tot, secs in results],
+            'unmatched_source_files': us, 'unmatched_target_files': ut,
+            'output_dir': od, 'elapsed_seconds': round(time.time() - t_batch, 1),
+            'generated_at': datetime.now().isoformat(timespec='seconds'),
+        }, f, indent=2)
+    logger.info(f"\n  Batch summary: {sf}\n  Batch summary (JSON): {sj}")
+    return 2 if er else (1 if fl else 0)
 
 
 # =============================================================================
@@ -1580,23 +1858,45 @@ def run_batch_comparison(sd, td, args):
 # =============================================================================
 
 def parse_arguments():
-    p = argparse.ArgumentParser(description="CSV Comparator (DuckDB) - Migration Validation",
+    p = argparse.ArgumentParser(
+        description="CSV Comparator (DuckDB) - Hive -> Snowflake migration parity checks",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Modes:\n  Single: python csv_comparator_duckdb.py source.csv target.csv [KEY_COL ...]\n  Batch:  python csv_comparator_duckdb.py ./source_csv ./target_csv")
-    p.add_argument("source_csv", nargs="?")
-    p.add_argument("target_csv", nargs="?")
-    p.add_argument("key_columns", nargs="*")
-    p.add_argument("--output-dir", dest="output_dir")
-    p.add_argument("--no-normalisation", dest="no_normalisation", action="store_true", default=False)
-    p.add_argument("--decimal-precision", dest="decimal_precision", type=int, default=6)
-    p.add_argument("--esc-char", dest="escape_char", type=str, default=None)
-    p.add_argument("--output-format", dest="output_format", type=str, default="xlsx", choices=["csv","xlsx"])
-    p.add_argument("--detect-duplicates", dest="detect_duplicates", action="store_true", default=False)
+        epilog="""Modes:
+  Single: python csv_comparator_duckdb.py source.csv target.csv [KEY_COL ...]
+  Batch:  python csv_comparator_duckdb.py ./source_csv ./target_csv
+          (pairs Source_<schema>__<table>*.csv with Target_<schema>__<table>*.csv)
+
+Exit codes: 0 = parity confirmed, 1 = discrepancies found, 2 = error.
+
+Outputs per table: discrepancy report (.xlsx/.csv), _column_summary.csv
+(defects per column), _column_reference.txt, _summary.json (verdict, counts,
+timings), and a full log in batch mode.""")
+    p.add_argument("source_csv", nargs="?", help="source CSV file, or source folder in batch mode")
+    p.add_argument("target_csv", nargs="?", help="target CSV file, or target folder in batch mode")
+    p.add_argument("key_columns", nargs="*", help="composite key columns (auto-detected if omitted; "
+                   "strongly recommended on wide tables)")
+    p.add_argument("--output-dir", dest="output_dir", help="directory for reports (default: cwd / batch_comparison_<ts>)")
+    p.add_argument("--no-normalisation", dest="no_normalisation", action="store_true", default=False,
+                   help="byte-for-byte comparison (only ''/nan/nat are treated as NULL)")
+    p.add_argument("--decimal-precision", dest="decimal_precision", type=int, default=6,
+                   help="decimal places kept when comparing numerics (default 6)")
+    p.add_argument("--esc-char", dest="escape_char", type=str, default=None, help="CSV escape character")
+    p.add_argument("--output-format", dest="output_format", type=str, default="xlsx", choices=["csv", "xlsx"],
+                   help="report format (csv is written directly by DuckDB and is much faster for large reports)")
+    p.add_argument("--detect-duplicates", dest="detect_duplicates", action="store_true", default=False,
+                   help="also report rows duplicated within each file")
+    p.add_argument("--max-report-rows", dest="max_report_rows", type=int, default=5_000_000,
+                   help="cap on rows written to the discrepancy report (summary counts stay exact)")
+    p.add_argument("--memory-limit", dest="memory_limit", type=str, default=None,
+                   help="DuckDB memory limit, e.g. 16GB (default: 80%% of RAM); tables beyond it spill to disk")
+    p.add_argument("--threads", dest="threads", type=int, default=None, help="DuckDB thread cap (default: all cores)")
+    p.add_argument("--work-dir", dest="work_dir", type=str, default=None,
+                   help="fast local disk for the on-disk database and spill files (default: system temp)")
     p.add_argument("-v", "--verbose", action="store_true")
     return p.parse_args()
 
 
-def main():
+def main() -> int:
     args = parse_arguments()
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -1606,50 +1906,57 @@ def main():
 
     if args.source_csv and args.target_csv:
         if os.path.isdir(args.source_csv) and os.path.isdir(args.target_csv):
-            run_batch_comparison(args.source_csv, args.target_csv, args); return
+            return run_batch_comparison(args.source_csv, args.target_csv, args)
         sf, tf = args.source_csv, args.target_csv
         kc = args.key_columns or None
-        od, sn, dp, ec, of_, dd = args.output_dir, args.no_normalisation, args.decimal_precision, args.escape_char, args.output_format, args.detect_duplicates
     else:
         logger.info("\nUsage: python csv_comparator_duckdb.py <source> <target> [keys...] [options]")
         sf = input("Source CSV: ").strip(); tf = input("Target CSV: ").strip()
         ki = input("Key columns (comma-separated or Enter): ").strip()
         kc = [c.strip() for c in ki.split(',')] if ki else None
-        od, sn, dp, ec, of_, dd = None, False, DEFAULT_NUMERIC_PRECISION, None, "xlsx", False
+    od, sn, dp, ec, of_, dd = (args.output_dir, args.no_normalisation, args.decimal_precision,
+                               args.escape_char, args.output_format, args.detect_duplicates)
 
-    for path, name in [(sf,"Source"),(tf,"Target")]:
-        if not os.path.exists(path):
-            logger.error(f"\n[X] {name} not found: {path}"); sys.exit(1)
+    for path, name in [(sf, "Source"), (tf, "Target")]:
+        if not os.path.isfile(path):
+            logger.error(f"\n[X] {name} file not found: {path}"); return 2
 
     logger.info(f"\nSource: {sf}\nTarget: {tf}\nKeys: {', '.join(kc) if kc else 'Auto-detect'}")
     if od: logger.info(f"Output dir: {od}")
     logger.info(f"Normalisation: {'Off' if sn else 'On'}, Precision: {dp}, Escape: {repr(ec) if ec else 'None'}")
     logger.info(f"Format: {of_.upper()}, Duplicates: {'On' if dd else 'Off'}, Engine: DuckDB {duckdb.__version__}")
 
-    logger.info("\n"+"-"*40+"\nLoading files into DuckDB...")
-    con = create_duckdb_connection()
+    t0 = time.time()
+    con = create_duckdb_connection(args.work_dir, args.memory_limit, args.threads)
     try:
+        logger.info("\n" + "-"*40 + "\nLoading files into DuckDB...")
         sc, _ = load_csv_to_duckdb(con, sf, 'source_raw', 'Source (Hive)', ec)
         tc, _ = load_csv_to_duckdb(con, tf, 'target_raw', 'Target (Snowflake)', ec)
-    except CSVComparatorError:
-        sys.exit(1)
+        cmp = DuckDBComparator(con, 'source_raw', 'target_raw', sc, tc,
+            key_columns=kc, skip_normalisation=sn, decimal_precision=dp, detect_duplicates=dd)
+        cmp.compare()
 
-    cmp = DuckDBComparator(con, 'source_raw', 'target_raw', sc, tc,
-        key_columns=kc, skip_normalisation=sn, decimal_precision=dp, detect_duplicates=dd)
-    discs = cmp.compare()
-
-    bn = os.path.splitext(os.path.basename(sf))[0]
-    pts = bn.rsplit('_', 2)
-    tn = '_'.join(pts[:-2]) if len(pts)>=3 and pts[-2].isdigit() and pts[-1].isdigit() else bn
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    ofn = f"{tn}_discrepancy_report_{ts}"
-    if od:
-        os.makedirs(od, exist_ok=True); ofn = os.path.join(od, ofn)
-
-    generate_report(discs, ofn, column_headers=(cmp.all_source_columns, cmp.all_target_columns), output_format=of_)
-    logger.info("\n"+"="*70+"\nComparison Complete!\n"+"="*70)
-    con.close()
+        bn = os.path.splitext(os.path.basename(sf))[0]
+        pts = bn.rsplit('_', 2)
+        tn = '_'.join(pts[:-2]) if len(pts) >= 3 and pts[-2].isdigit() and pts[-1].isdigit() else bn
+        ofn = f"{tn}_discrepancy_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        if od:
+            os.makedirs(od, exist_ok=True); ofn = os.path.join(od, ofn)
+        info = generate_report_from_table(con, cmp, ofn, output_format=of_, max_rows=args.max_report_rows,
+            run_info={'source_file': sf, 'target_file': tf, 'elapsed_seconds': round(time.time() - t0, 1)})
+        total = info['total_discrepancies']
+        logger.info("\n" + "="*70)
+        logger.info(f"Comparison Complete: {'PASS - parity confirmed' if total == 0 else f'FAIL - {total:,} discrepancies'} "
+                    f"({time.time()-t0:.1f}s)")
+        logger.info("="*70)
+        return 0 if total == 0 else 1
+    except CSVComparatorError as e:
+        logger.error(f"\n[X] {e}"); return 2
+    except Exception as e:
+        logger.error(f"\n[X] Unexpected error: {e}", exc_info=True); return 2
+    finally:
+        close_duckdb_connection(con)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

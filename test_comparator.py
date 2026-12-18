@@ -208,12 +208,12 @@ run_test("Negative decimal: -3.14 matches",
     {},
     key_columns=['ID'])
 
-run_test("Zero forms: 0→false (boolean), 0.0→0 (numeric), so A mismatches",
-    [['ID','A','B'],
-     ['K1','0','0.0']],
-    [['ID','A','B'],
-     ['K1','0','0']],
-    {'VALUE_MISMATCH': 1},  # A: false vs false=OK, B: 0 vs false=MISMATCH
+run_test("Zero forms: 0 vs 0.0 vs 0.00 all equal (Hive int 0 vs Snowflake NUMBER 0.00)",
+    [['ID','A','B','C'],
+     ['K1','0','0.0','1']],
+    [['ID','A','B','C'],
+     ['K1','0.00','0','1.00']],
+    {},
     key_columns=['ID'])
 
 run_test("Leading plus sign: +42 vs 42",
@@ -464,8 +464,8 @@ test_values = [
     ('NULL', None), ('null', None), ('None', None), ('none', None),
     ('', None), ('nan', None), ('NaN', None), ('N/A', None), ('na', None),
     ('NAT', None), ('#N/A', None),
-    ('TRUE', 'true'), ('true', 'true'), ('Yes', 'true'), ('y', 'true'), ('1', 'true'),
-    ('FALSE', 'false'), ('false', 'false'), ('No', 'false'), ('n', 'false'), ('0', 'false'),
+    ('TRUE', '1'), ('true', '1'), ('Yes', '1'), ('y', '1'), ('1', '1'),
+    ('FALSE', '0'), ('false', '0'), ('No', '0'), ('n', '0'), ('0', '0'),
     ('100.50', '100.5'), ('200.00', '200'), ('42', '42'), ('-7', '-7'),
     ('1,234', '1234'), ('1,234.56', '1234.56'),
     ('400.123456789', '400.123456'),
