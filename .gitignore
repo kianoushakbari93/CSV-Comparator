@@ -25,3 +25,6 @@ env/
 # Temp files
 *.tmp
 cleaned_*.csv
+
+# Claude Code
+.claude/
